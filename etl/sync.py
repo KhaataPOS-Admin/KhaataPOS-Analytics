@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -13,7 +14,7 @@ import psycopg2
 from bson import Binary, Decimal128, ObjectId
 from bson.int64 import Int64
 from psycopg2 import extensions as pg_ext
-from psycopg2.extras import Json, execute_batch
+from psycopg2.extras import Json
 from pymongo import MongoClient
 from pymongo.read_preferences import ReadPreference
 
@@ -327,27 +328,29 @@ class Warehouse:
     def upsert(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
         if not rows:
             return
+        placeholders = sql.count("%s")
+        if len(rows[0]) != placeholders:
+            raise ValueError(
+                f"SQL has {placeholders} placeholders but row has {len(rows[0])} values"
+            )
         with self.conn.cursor() as cur:
-            execute_batch(cur, sql, rows, page_size=500)
+            for row in rows:
+                cur.execute(sql, row)
 
     def replace_order_lines(self, order_ids: Iterable[str], rows: list[tuple[Any, ...]]) -> None:
         ids = list({item for item in order_ids if item})
+        line_sql = """
+            INSERT INTO fact_order_lines (
+              order_id, line_no, display_id, tenant_id, tenant_display_id,
+              product_id, product_display_id, product_name,
+              quantity, unit_price, line_total, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """
         with self.conn.cursor() as cur:
             if ids:
                 cur.execute("DELETE FROM fact_order_lines WHERE order_id = ANY(%s)", (ids,))
-            if rows:
-                execute_batch(
-                    cur,
-                    """
-                    INSERT INTO fact_order_lines (
-                      order_id, line_no, display_id, tenant_id, tenant_display_id,
-                      product_id, product_display_id, product_name,
-                      quantity, unit_price, line_total, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    rows,
-                    page_size=500,
-                )
+            for row in rows:
+                cur.execute(line_sql, row)
 
     def ensure_raw_view(self, collection_name: str) -> None:
         if not SAFE_IDENT.match(collection_name):
@@ -427,7 +430,7 @@ INSERT INTO fact_subscriptions (
   subscription_id, display_id, tenant_id, tenant_display_id, plan_slug, plan_name,
   status, billing_cycle, amount, currency, trial_ends_at, current_period_end,
   cancelled_at, created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
 ON CONFLICT (subscription_id) DO UPDATE SET
   display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
   tenant_display_id = EXCLUDED.tenant_display_id, plan_slug = EXCLUDED.plan_slug,
@@ -865,6 +868,7 @@ def main() -> None:
         try:
             run_once()
         except Exception as exc:
+            traceback.print_exc()
             print(f"ETL failed: {exc}")
             if once:
                 raise
