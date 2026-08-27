@@ -7,11 +7,14 @@ CREATE TABLE IF NOT EXISTS etl_watermarks (
 
 CREATE TABLE IF NOT EXISTS dim_tenant (
   tenant_id text PRIMARY KEY,
+  display_id text,
   slug text,
   name text,
   business_type text,
   status text,
   registration_status text,
+  email text,
+  phone text,
   city text,
   state text,
   country text,
@@ -24,13 +27,18 @@ CREATE TABLE IF NOT EXISTS dim_tenant (
 
 CREATE INDEX IF NOT EXISTS dim_tenant_status_idx ON dim_tenant (status);
 CREATE INDEX IF NOT EXISTS dim_tenant_type_idx ON dim_tenant (business_type);
+CREATE INDEX IF NOT EXISTS dim_tenant_display_idx ON dim_tenant (display_id);
 
 CREATE TABLE IF NOT EXISTS dim_customer (
   customer_id text PRIMARY KEY,
+  display_id text,
   tenant_id text NOT NULL,
+  tenant_display_id text,
   customer_code text,
   name text,
+  phone text,
   phone_masked text,
+  email text,
   email_domain text,
   city text,
   state text,
@@ -48,16 +56,21 @@ CREATE TABLE IF NOT EXISTS dim_customer (
 
 CREATE INDEX IF NOT EXISTS dim_customer_tenant_idx ON dim_customer (tenant_id);
 CREATE INDEX IF NOT EXISTS dim_customer_last_order_idx ON dim_customer (last_order_at);
+CREATE INDEX IF NOT EXISTS dim_customer_display_idx ON dim_customer (display_id);
 
 CREATE TABLE IF NOT EXISTS fact_leads (
   lead_id text PRIMARY KEY,
+  display_id text,
   name text,
+  email text,
   email_domain text,
+  phone text,
   phone_masked text,
   company_name text,
   business_type text,
   plan_slug text,
   status text,
+  message text,
   message_present boolean,
   created_at timestamptz,
   updated_at timestamptz,
@@ -66,10 +79,13 @@ CREATE TABLE IF NOT EXISTS fact_leads (
 
 CREATE INDEX IF NOT EXISTS fact_leads_created_idx ON fact_leads (created_at);
 CREATE INDEX IF NOT EXISTS fact_leads_status_idx ON fact_leads (status);
+CREATE INDEX IF NOT EXISTS fact_leads_display_idx ON fact_leads (display_id);
 
 CREATE TABLE IF NOT EXISTS fact_subscriptions (
   subscription_id text PRIMARY KEY,
+  display_id text,
   tenant_id text NOT NULL,
+  tenant_display_id text,
   plan_slug text,
   plan_name text,
   status text,
@@ -89,9 +105,12 @@ CREATE INDEX IF NOT EXISTS fact_subscriptions_status_idx ON fact_subscriptions (
 
 CREATE TABLE IF NOT EXISTS fact_orders (
   order_id text PRIMARY KEY,
+  display_id text,
   tenant_id text NOT NULL,
+  tenant_display_id text,
   branch_id text,
   customer_id text,
+  customer_display_id text,
   order_number text,
   source text,
   order_type text,
@@ -114,12 +133,16 @@ CREATE INDEX IF NOT EXISTS fact_orders_tenant_created_idx ON fact_orders (tenant
 CREATE INDEX IF NOT EXISTS fact_orders_status_idx ON fact_orders (status);
 CREATE INDEX IF NOT EXISTS fact_orders_source_idx ON fact_orders (source);
 CREATE INDEX IF NOT EXISTS fact_orders_unpaid_idx ON fact_orders (is_unpaid) WHERE is_unpaid;
+CREATE INDEX IF NOT EXISTS fact_orders_display_idx ON fact_orders (display_id);
 
 CREATE TABLE IF NOT EXISTS fact_order_lines (
   order_id text NOT NULL,
   line_no integer NOT NULL,
+  display_id text,
   tenant_id text NOT NULL,
+  tenant_display_id text,
   product_id text,
+  product_display_id text,
   product_name text,
   quantity numeric(14, 3),
   unit_price numeric(14, 2),
@@ -132,8 +155,11 @@ CREATE INDEX IF NOT EXISTS fact_order_lines_tenant_idx ON fact_order_lines (tena
 
 CREATE TABLE IF NOT EXISTS fact_payments (
   payment_id text PRIMARY KEY,
+  display_id text,
   tenant_id text NOT NULL,
+  tenant_display_id text,
   order_id text,
+  order_display_id text,
   customer_id text,
   amount numeric(14, 2),
   refunded_amount numeric(14, 2),
@@ -148,6 +174,24 @@ CREATE TABLE IF NOT EXISTS fact_payments (
 
 CREATE INDEX IF NOT EXISTS fact_payments_tenant_created_idx ON fact_payments (tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS fact_payments_status_idx ON fact_payments (status);
+
+CREATE TABLE IF NOT EXISTS mongo_docs (
+  collection_name text NOT NULL,
+  document_id text NOT NULL,
+  display_id text,
+  tenant_id text,
+  tenant_display_id text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  doc jsonb NOT NULL,
+  loaded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (collection_name, document_id)
+);
+
+CREATE INDEX IF NOT EXISTS mongo_docs_collection_idx ON mongo_docs (collection_name);
+CREATE INDEX IF NOT EXISTS mongo_docs_tenant_idx ON mongo_docs (tenant_display_id);
+CREATE INDEX IF NOT EXISTS mongo_docs_updated_idx ON mongo_docs (updated_at);
+CREATE INDEX IF NOT EXISTS mongo_docs_display_idx ON mongo_docs (display_id);
 
 CREATE OR REPLACE VIEW v_saas_funnel AS
 SELECT
@@ -166,3 +210,13 @@ SELECT
   coalesce(sum(grand_total), 0) AS gmv
 FROM fact_orders
 GROUP BY 1, 2, 3;
+
+CREATE OR REPLACE VIEW v_mongo_collections AS
+SELECT
+  collection_name,
+  count(*) AS documents,
+  max(updated_at) AS last_updated_at,
+  max(loaded_at) AS last_loaded_at
+FROM mongo_docs
+GROUP BY collection_name
+ORDER BY collection_name;
