@@ -48,6 +48,8 @@ services:
       SUPERSET_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-analytics}:${POSTGRES_PASSWORD}@postgres:5432/superset
       REDIS_HOST: redis
       SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      POSTGRES_USER: ${POSTGRES_USER:-analytics}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
       - '127.0.0.1:8088:8088'
     depends_on:
@@ -55,6 +57,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      etl:
 
 volumes:
   warehouse_pg:

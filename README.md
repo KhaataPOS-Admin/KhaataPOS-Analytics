@@ -12,6 +12,8 @@ Typed tables (`dim_tenant`, `dim_customer`, `fact_leads`, `fact_orders`, …) ke
 
 Every other Mongo collection lands in `mongo_docs` (JSONB) plus a view `raw_<collection>` (example: `raw_products`, `raw_users`). OTP collections and password/token fields are skipped. After each ETL run, SQL Lab → `SELECT * FROM v_mongo_collections`.
 
+Daily dashboard is created automatically: **Dashboards → KhaataPOS Daily** (`/superset/dashboard/daily/`). It shows today's leads, unpaid ₹2 signups, trials, paid shops, GMV, carts, payments, and ETL health (IST).
+
 Clone:
 
 ```bash

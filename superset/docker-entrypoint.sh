@@ -54,5 +54,7 @@ superset fab create-admin \
 
 superset init
 
+python /app/pythonpath/bootstrap_daily_dashboard.py || echo "WARN: daily dashboard bootstrap skipped"
+
 echo "Starting Superset..."
 exec /usr/bin/run-server.sh
