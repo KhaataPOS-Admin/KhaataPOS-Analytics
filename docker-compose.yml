@@ -20,6 +20,30 @@ services:
     ports:
       - '127.0.0.1:5433:5432'
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: khaatapos_data
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_clickhouse}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - warehouse_ch:/var/lib/clickhouse
+      - ./clickhouse/config.d:/etc/clickhouse-server/config.d:ro
+    ports:
+      - '127.0.0.1:8123:8123'
+      - '127.0.0.1:9000:9000'
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8123/ping | grep -q Ok']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -35,9 +59,15 @@ services:
     env_file: .env
     environment:
       WAREHOUSE_URL: postgresql://${POSTGRES_USER:-analytics}:${POSTGRES_PASSWORD}@postgres:5432/khaatapos_warehouse
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_clickhouse}
+      CLICKHOUSE_DB: khaatapos_data
       ETL_ONCE: '0'
     depends_on:
       postgres:
+        condition: service_healthy
+      clickhouse:
         condition: service_healthy
 
   superset:
@@ -50,6 +80,8 @@ services:
       SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
       POSTGRES_USER: ${POSTGRES_USER:-analytics}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_clickhouse}
     ports:
       - '127.0.0.1:8088:8088'
     depends_on:
@@ -57,8 +89,11 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      clickhouse:
+        condition: service_healthy
       etl:
         condition: service_started
 
 volumes:
   warehouse_pg:
+  warehouse_ch:

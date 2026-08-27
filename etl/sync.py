@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -13,10 +14,12 @@ from typing import Any, Iterable
 import psycopg2
 from bson import Binary, Decimal128, ObjectId
 from bson.int64 import Int64
-from psycopg2 import extensions as pg_ext
+from psycopg2 import sql as pgsql
 from psycopg2.extras import Json
 from pymongo import MongoClient
 from pymongo.read_preferences import ReadPreference
+
+from clickhouse_wh import ClickHouseWarehouse, ch_dt, flatten_fields, s, u8, ver_of
 
 CART_STATUSES = {"draft", "held"}
 UNPAID_STATUSES = {"unpaid", "partial"}
@@ -286,28 +289,102 @@ class Warehouse:
         sql = path.read_text(encoding="utf-8")
         with self.conn.cursor() as cur:
             cur.execute(sql)
-            cur.execute("SELECT 1 FROM etl_watermarks WHERE collection_name = %s", ("schema:v2",))
+            cur.execute(
+                """
+                SELECT EXISTS (
+                  SELECT 1 FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'mongo_docs'
+                )
+                """
+            )
+            if cur.fetchone()[0]:
+                cur.execute("SELECT DISTINCT collection_name FROM public.mongo_docs")
+                names = [row[0] for row in cur.fetchall() if row[0] and SAFE_IDENT.match(row[0])]
+                for name in names:
+                    self._create_row_table(cur, name)
+                    cur.execute(
+                        pgsql.SQL(
+                            """
+                            INSERT INTO {}.{} (
+                              document_id, display_id, tenant_id, tenant_display_id,
+                              created_at, updated_at, doc, loaded_at
+                            )
+                            SELECT document_id, display_id, tenant_id, tenant_display_id,
+                                   created_at, updated_at, doc, loaded_at
+                            FROM public.mongo_docs
+                            WHERE collection_name = %s
+                            ON CONFLICT (document_id) DO NOTHING
+                            """
+                        ).format(pgsql.Identifier("row_data"), pgsql.Identifier(name)),
+                        (name,),
+                    )
+                print(f"migrated public.mongo_docs → row_data ({len(names)} tables)")
+            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v3",))
             if not cur.fetchone():
                 cur.execute(
                     """
-                    DELETE FROM etl_watermarks
+                    DELETE FROM ops.etl_watermarks
                     WHERE collection_name = ANY(%s)
                     """,
-                    (["tenants", "sales_leads", "subscriptions", "customers", "orders", "payments"],),
+                    (
+                        [
+                            "tenants",
+                            "sales_leads",
+                            "subscriptions",
+                            "customers",
+                            "orders",
+                            "payments",
+                        ],
+                    ),
                 )
                 cur.execute(
                     """
-                    INSERT INTO etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
-                    VALUES ('schema:v2', now(), now(), 0)
+                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
+                    VALUES ('schema:v3', now(), now(), 0)
                     """
                 )
-                print("reset typed watermarks for display_id / full PII backfill")
+                print("reset watermarks for ClickHouse / row_data backfill")
         self.conn.commit()
-        print("warehouse schema ensured")
+        print("postgres row_data schema ensured")
+
+    def _create_row_table(self, cur, name: str) -> None:
+        cur.execute(
+            pgsql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {}.{} (
+                  document_id text PRIMARY KEY,
+                  display_id text,
+                  tenant_id text,
+                  tenant_display_id text,
+                  created_at timestamptz,
+                  updated_at timestamptz,
+                  doc jsonb NOT NULL,
+                  loaded_at timestamptz NOT NULL DEFAULT now()
+                )
+                """
+            ).format(pgsql.Identifier("row_data"), pgsql.Identifier(name))
+        )
+        cur.execute(
+            pgsql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.{} (tenant_display_id)").format(
+                pgsql.Identifier(f"{name}_tenant_idx"),
+                pgsql.Identifier("row_data"),
+                pgsql.Identifier(name),
+            )
+        )
+        cur.execute(
+            pgsql.SQL("CREATE INDEX IF NOT EXISTS {} ON {}.{} (updated_at)").format(
+                pgsql.Identifier(f"{name}_updated_idx"),
+                pgsql.Identifier("row_data"),
+                pgsql.Identifier(name),
+            )
+        )
 
     def get_watermark(self, name: str) -> datetime | None:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT last_updated_at FROM etl_watermarks WHERE collection_name = %s", (name,))
+            cur.execute(
+                "SELECT last_updated_at FROM ops.etl_watermarks WHERE collection_name = %s",
+                (name,),
+            )
             row = cur.fetchone()
             return row[0] if row else None
 
@@ -315,7 +392,7 @@ class Warehouse:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
+                INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
                 VALUES (%s, %s, now(), %s)
                 ON CONFLICT (collection_name) DO UPDATE SET
                   last_updated_at = EXCLUDED.last_updated_at,
@@ -337,35 +414,29 @@ class Warehouse:
             for row in rows:
                 cur.execute(sql, row)
 
-    def replace_order_lines(self, order_ids: Iterable[str], rows: list[tuple[Any, ...]]) -> None:
-        ids = list({item for item in order_ids if item})
-        line_sql = """
-            INSERT INTO fact_order_lines (
-              order_id, line_no, display_id, tenant_id, tenant_display_id,
-              product_id, product_display_id, product_name,
-              quantity, unit_price, line_total, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """
-        with self.conn.cursor() as cur:
-            if ids:
-                cur.execute("DELETE FROM fact_order_lines WHERE order_id = ANY(%s)", (ids,))
-            for row in rows:
-                cur.execute(line_sql, row)
-
-    def ensure_raw_view(self, collection_name: str) -> None:
-        if not SAFE_IDENT.match(collection_name):
+    def upsert_row_docs(self, collection: str, rows: list[tuple[Any, ...]]) -> None:
+        if not rows or not SAFE_IDENT.match(collection):
             return
-        quoted = pg_ext.adapt(collection_name).getquoted().decode("utf-8")
         with self.conn.cursor() as cur:
-            cur.execute(
-                f"""
-                CREATE OR REPLACE VIEW raw_{collection_name} AS
-                SELECT document_id, display_id, tenant_id, tenant_display_id,
-                       created_at, updated_at, doc, loaded_at
-                FROM mongo_docs
-                WHERE collection_name = {quoted}
+            self._create_row_table(cur, collection)
+            stmt = pgsql.SQL(
                 """
-            )
+                INSERT INTO {}.{} (
+                  document_id, display_id, tenant_id, tenant_display_id,
+                  created_at, updated_at, doc, loaded_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (document_id) DO UPDATE SET
+                  display_id = EXCLUDED.display_id,
+                  tenant_id = EXCLUDED.tenant_id,
+                  tenant_display_id = EXCLUDED.tenant_display_id,
+                  created_at = EXCLUDED.created_at,
+                  updated_at = EXCLUDED.updated_at,
+                  doc = EXCLUDED.doc,
+                  loaded_at = now()
+                """
+            ).format(pgsql.Identifier("row_data"), pgsql.Identifier(collection))
+            for row in rows:
+                cur.execute(stmt, row)
 
     def commit(self) -> None:
         self.conn.commit()
@@ -374,120 +445,84 @@ class Warehouse:
         self.conn.close()
 
 
-TENANT_SQL = """
-INSERT INTO dim_tenant (
-  tenant_id, display_id, slug, name, business_type, status, registration_status,
-  email, phone, city, state, country, trial_mandate_status, self_serve,
-  created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (tenant_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, slug = EXCLUDED.slug, name = EXCLUDED.name,
-  business_type = EXCLUDED.business_type, status = EXCLUDED.status,
-  registration_status = EXCLUDED.registration_status, email = EXCLUDED.email,
-  phone = EXCLUDED.phone, city = EXCLUDED.city, state = EXCLUDED.state,
-  country = EXCLUDED.country, trial_mandate_status = EXCLUDED.trial_mandate_status,
-  self_serve = EXCLUDED.self_serve, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
+def nstr(value: Any) -> str:
+    return "" if value is None else str(value)
 
-CUSTOMER_SQL = """
-INSERT INTO dim_customer (
-  customer_id, display_id, tenant_id, tenant_display_id, customer_code, name,
-  phone, phone_masked, email, email_domain, city, state, segment, status,
-  total_orders, total_spent, first_order_at, last_order_at, last_activity_at,
-  created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (customer_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
-  tenant_display_id = EXCLUDED.tenant_display_id, customer_code = EXCLUDED.customer_code,
-  name = EXCLUDED.name, phone = EXCLUDED.phone, phone_masked = EXCLUDED.phone_masked,
-  email = EXCLUDED.email, email_domain = EXCLUDED.email_domain, city = EXCLUDED.city,
-  state = EXCLUDED.state, segment = EXCLUDED.segment, status = EXCLUDED.status,
-  total_orders = EXCLUDED.total_orders, total_spent = EXCLUDED.total_spent,
-  first_order_at = EXCLUDED.first_order_at, last_order_at = EXCLUDED.last_order_at,
-  last_activity_at = EXCLUDED.last_activity_at, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
 
-LEAD_SQL = """
-INSERT INTO fact_leads (
-  lead_id, display_id, name, email, email_domain, phone, phone_masked,
-  company_name, business_type, plan_slug, status, message, message_present,
-  created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (lead_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, name = EXCLUDED.name, email = EXCLUDED.email,
-  email_domain = EXCLUDED.email_domain, phone = EXCLUDED.phone,
-  phone_masked = EXCLUDED.phone_masked, company_name = EXCLUDED.company_name,
-  business_type = EXCLUDED.business_type, plan_slug = EXCLUDED.plan_slug,
-  status = EXCLUDED.status, message = EXCLUDED.message,
-  message_present = EXCLUDED.message_present, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
+def nnum(value: Any) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
-SUB_SQL = """
-INSERT INTO fact_subscriptions (
-  subscription_id, display_id, tenant_id, tenant_display_id, plan_slug, plan_name,
-  status, billing_cycle, amount, currency, trial_ends_at, current_period_end,
-  cancelled_at, created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (subscription_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
-  tenant_display_id = EXCLUDED.tenant_display_id, plan_slug = EXCLUDED.plan_slug,
-  plan_name = EXCLUDED.plan_name, status = EXCLUDED.status,
-  billing_cycle = EXCLUDED.billing_cycle, amount = EXCLUDED.amount,
-  currency = EXCLUDED.currency, trial_ends_at = EXCLUDED.trial_ends_at,
-  current_period_end = EXCLUDED.current_period_end, cancelled_at = EXCLUDED.cancelled_at,
-  created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
 
-ORDER_SQL = """
-INSERT INTO fact_orders (
-  order_id, display_id, tenant_id, tenant_display_id, branch_id, customer_id,
-  customer_display_id, order_number, source, order_type, status, payment_status,
-  item_count, subtotal, tax_total, discount_total, grand_total, is_cart, is_unpaid,
-  completed_at, created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (order_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
-  tenant_display_id = EXCLUDED.tenant_display_id, branch_id = EXCLUDED.branch_id,
-  customer_id = EXCLUDED.customer_id, customer_display_id = EXCLUDED.customer_display_id,
-  order_number = EXCLUDED.order_number, source = EXCLUDED.source,
-  order_type = EXCLUDED.order_type, status = EXCLUDED.status,
-  payment_status = EXCLUDED.payment_status, item_count = EXCLUDED.item_count,
-  subtotal = EXCLUDED.subtotal, tax_total = EXCLUDED.tax_total,
-  discount_total = EXCLUDED.discount_total, grand_total = EXCLUDED.grand_total,
-  is_cart = EXCLUDED.is_cart, is_unpaid = EXCLUDED.is_unpaid,
-  completed_at = EXCLUDED.completed_at, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
+def stamp_row(row: list[Any], updated: datetime | None) -> list[Any]:
+    loaded = datetime.now(timezone.utc)
+    return row + [loaded, ver_of(updated, loaded)]
 
-PAYMENT_SQL = """
-INSERT INTO fact_payments (
-  payment_id, display_id, tenant_id, tenant_display_id, order_id, order_display_id,
-  customer_id, amount, refunded_amount, currency, method, provider, status,
-  created_at, updated_at, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (payment_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
-  tenant_display_id = EXCLUDED.tenant_display_id, order_id = EXCLUDED.order_id,
-  order_display_id = EXCLUDED.order_display_id, customer_id = EXCLUDED.customer_id,
-  amount = EXCLUDED.amount, refunded_amount = EXCLUDED.refunded_amount,
-  currency = EXCLUDED.currency, method = EXCLUDED.method, provider = EXCLUDED.provider,
-  status = EXCLUDED.status, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, loaded_at = now()
-"""
 
-MONGO_DOC_SQL = """
-INSERT INTO mongo_docs (
-  collection_name, document_id, display_id, tenant_id, tenant_display_id,
-  created_at, updated_at, doc, loaded_at
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
-ON CONFLICT (collection_name, document_id) DO UPDATE SET
-  display_id = EXCLUDED.display_id, tenant_id = EXCLUDED.tenant_id,
-  tenant_display_id = EXCLUDED.tenant_display_id, created_at = EXCLUDED.created_at,
-  updated_at = EXCLUDED.updated_at, doc = EXCLUDED.doc, loaded_at = now()
-"""
+TENANT_COLS = [
+    "tenant_id", "display_id", "slug", "name", "business_type", "status",
+    "registration_status", "email", "phone", "city", "state", "country",
+    "trial_mandate_status", "self_serve", "created_at", "updated_at", "loaded_at", "ver",
+]
+CUSTOMER_COLS = [
+    "customer_id", "display_id", "tenant_id", "tenant_display_id", "customer_code", "name",
+    "phone", "phone_masked", "email", "email_domain", "city", "state", "segment", "status",
+    "total_orders", "total_spent", "first_order_at", "last_order_at", "last_activity_at",
+    "created_at", "updated_at", "loaded_at", "ver",
+]
+LEAD_COLS = [
+    "lead_id", "display_id", "name", "email", "email_domain", "phone", "phone_masked",
+    "company_name", "business_type", "plan_slug", "status", "message", "message_present",
+    "created_at", "updated_at", "loaded_at", "ver",
+]
+SUB_COLS = [
+    "subscription_id", "display_id", "tenant_id", "tenant_display_id", "plan_slug", "plan_name",
+    "status", "billing_cycle", "amount", "currency", "trial_ends_at", "current_period_end",
+    "cancelled_at", "created_at", "updated_at", "loaded_at", "ver",
+]
+ORDER_COLS = [
+    "order_id", "display_id", "tenant_id", "tenant_display_id", "branch_id", "customer_id",
+    "customer_display_id", "order_number", "source", "order_type", "status", "payment_status",
+    "item_count", "subtotal", "tax_total", "discount_total", "grand_total", "is_cart", "is_unpaid",
+    "completed_at", "created_at", "updated_at", "loaded_at", "ver",
+]
+LINE_COLS = [
+    "order_id", "line_no", "display_id", "tenant_id", "tenant_display_id", "product_id",
+    "product_display_id", "product_name", "quantity", "unit_price", "line_total",
+    "created_at", "loaded_at", "ver",
+]
+PAYMENT_COLS = [
+    "payment_id", "display_id", "tenant_id", "tenant_display_id", "order_id", "order_display_id",
+    "customer_id", "amount", "refunded_amount", "currency", "method", "provider", "status",
+    "created_at", "updated_at", "loaded_at", "ver",
+]
+BRANCH_COLS = [
+    "branch_id", "display_id", "tenant_id", "tenant_display_id", "code", "name", "type",
+    "email", "phone", "city", "state", "is_active", "created_at", "updated_at", "loaded_at", "ver",
+]
+PRODUCT_COLS = [
+    "product_id", "display_id", "tenant_id", "tenant_display_id", "sku", "name", "slug",
+    "type", "unit", "price", "currency", "is_active", "created_at", "updated_at", "loaded_at", "ver",
+]
+USER_COLS = [
+    "user_id", "display_id", "tenant_id", "tenant_display_id", "email", "phone",
+    "first_name", "last_name", "realm", "status", "created_at", "updated_at", "loaded_at", "ver",
+]
+EMPLOYEE_COLS = [
+    "employee_id", "display_id", "tenant_id", "tenant_display_id", "employee_code",
+    "first_name", "last_name", "email", "phone", "status", "created_at", "updated_at", "loaded_at", "ver",
+]
+VENDOR_COLS = [
+    "vendor_id", "display_id", "tenant_id", "tenant_display_id", "name", "email", "phone",
+    "gst_number", "is_active", "created_at", "updated_at", "loaded_at", "ver",
+]
+INVOICE_COLS = [
+    "invoice_id", "display_id", "tenant_id", "tenant_display_id", "order_id", "customer_id",
+    "customer_display_id", "invoice_number", "type", "status", "currency", "amount_due",
+    "amount_paid", "created_at", "updated_at", "loaded_at", "ver",
+]
 
 
 def load_lookups(db) -> Lookups:
@@ -517,15 +552,14 @@ def load_lookups(db) -> Lookups:
     return lookups
 
 
-def sync_collection(wh: Warehouse, coll, name: str, mapper, sql: str) -> datetime | None:
+def sync_collection(wh: Warehouse, ch: ClickHouseWarehouse, coll, name: str, mapper) -> None:
     last = wh.get_watermark(name)
-    query = {**not_deleted(), **watermark_filter(last)} if name != "sales_leads" else watermark_filter(last)
-    if name == "sales_leads":
-        query = watermark_filter(last)
+    query = watermark_filter(last)
+    if name != "sales_leads":
+        query = {**not_deleted(), **query}
     cursor = coll.find(query).batch_size(500)
     rows: list[tuple[Any, ...]] = []
     extra_lines: list[tuple[Any, ...]] = []
-    order_ids: list[str] = []
     newest: datetime | None = last
     count = 0
     for doc in cursor:
@@ -536,7 +570,6 @@ def sync_collection(wh: Warehouse, coll, name: str, mapper, sql: str) -> datetim
             row, lines = mapped
             rows.append(row)
             extra_lines.extend(lines)
-            order_ids.append(row[0])
         else:
             rows.append(mapped)
         count += 1
@@ -544,28 +577,135 @@ def sync_collection(wh: Warehouse, coll, name: str, mapper, sql: str) -> datetim
         if updated and (newest is None or updated > newest):
             newest = updated
         if len(rows) >= 500:
-            flush(wh, name, sql, rows, extra_lines, order_ids)
-            rows, extra_lines, order_ids = [], [], []
-    flush(wh, name, sql, rows, extra_lines, order_ids)
+            flush_typed(ch, name, rows, extra_lines)
+            rows, extra_lines = [], []
+    flush_typed(ch, name, rows, extra_lines)
     wh.set_watermark(name, newest, count)
     wh.commit()
     print(f"{name}: upserted {count}")
-    return newest
 
 
-def flush(
-    wh: Warehouse,
+def flush_typed(
+    ch: ClickHouseWarehouse,
     name: str,
-    sql: str,
     rows: list[tuple[Any, ...]],
     extra_lines: list[tuple[Any, ...]],
-    order_ids: list[str],
 ) -> None:
-    if name == "orders":
-        wh.upsert(sql, rows)
-        wh.replace_order_lines(order_ids, extra_lines)
-    else:
-        wh.upsert(sql, rows)
+    if not rows:
+        return
+    if name == "tenants":
+        ch.insert_typed(
+            "dim_tenant",
+            TENANT_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nstr(r[7]), nstr(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
+                        nstr(r[12]), u8(r[13]), ch_dt(r[14]), ch_dt(r[15]),
+                    ],
+                    ch_dt(r[15]),
+                )
+                for r in rows
+            ],
+        )
+    elif name == "customers":
+        ch.insert_typed(
+            "dim_customer",
+            CUSTOMER_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nstr(r[7]), nstr(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
+                        nstr(r[12]), nstr(r[13]), int(r[14] or 0), nnum(r[15]),
+                        ch_dt(r[16]), ch_dt(r[17]), ch_dt(r[18]), ch_dt(r[19]), ch_dt(r[20]),
+                    ],
+                    ch_dt(r[20]),
+                )
+                for r in rows
+            ],
+        )
+    elif name == "sales_leads":
+        ch.insert_typed(
+            "fact_leads",
+            LEAD_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nstr(r[7]), nstr(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
+                        u8(r[12]), ch_dt(r[13]), ch_dt(r[14]),
+                    ],
+                    ch_dt(r[14]),
+                )
+                for r in rows
+            ],
+        )
+    elif name == "subscriptions":
+        ch.insert_typed(
+            "fact_subscriptions",
+            SUB_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nstr(r[7]), nnum(r[8]), nstr(r[9]), ch_dt(r[10]),
+                        ch_dt(r[11]), ch_dt(r[12]), ch_dt(r[13]), ch_dt(r[14]),
+                    ],
+                    ch_dt(r[14]),
+                )
+                for r in rows
+            ],
+        )
+    elif name == "orders":
+        ch.insert_typed(
+            "fact_orders",
+            ORDER_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nstr(r[7]), nstr(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
+                        int(r[12] or 0), nnum(r[13]), nnum(r[14]), nnum(r[15]), nnum(r[16]),
+                        u8(r[17]), u8(r[18]), ch_dt(r[19]), ch_dt(r[20]), ch_dt(r[21]),
+                    ],
+                    ch_dt(r[21]),
+                )
+                for r in rows
+            ],
+        )
+        if extra_lines:
+            ch.insert_typed(
+                "fact_order_lines",
+                LINE_COLS,
+                [
+                    stamp_row(
+                        [
+                            nstr(r[0]), int(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                            nstr(r[6]), nstr(r[7]), nnum(r[8]), nnum(r[9]), nnum(r[10]), ch_dt(r[11]),
+                        ],
+                        ch_dt(r[11]),
+                    )
+                    for r in extra_lines
+                ],
+            )
+    elif name == "payments":
+        ch.insert_typed(
+            "fact_payments",
+            PAYMENT_COLS,
+            [
+                stamp_row(
+                    [
+                        nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
+                        nstr(r[6]), nnum(r[7]), nnum(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
+                        nstr(r[12]), ch_dt(r[13]), ch_dt(r[14]),
+                    ],
+                    ch_dt(r[14]),
+                )
+                for r in rows
+            ],
+        )
 
 
 def map_tenant(lookups: Lookups):
@@ -785,48 +925,236 @@ def map_payment(lookups: Lookups):
     return mapper
 
 
-def sync_mongo_docs(wh: Warehouse, db, lookups: Lookups) -> None:
+def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups: Lookups) -> None:
+    tenant_id = oid(doc.get("tenantId"))
+    tenant_display = lookups.tenant(tenant_id)
+    updated = as_dt(doc.get("updatedAt"))
+    document_id = oid(doc.get("_id")) or ""
+    if name == "branches":
+        addr = doc.get("address") if isinstance(doc.get("address"), dict) else {}
+        code = text(doc.get("code"))
+        ch.insert_typed(
+            "dim_branch",
+            BRANCH_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        code or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(code),
+                        nstr(doc.get("name")),
+                        nstr(doc.get("type")),
+                        nstr(doc.get("email")),
+                        nstr(doc.get("phone")),
+                        nstr(address_part(addr, "city")),
+                        nstr(address_part(addr, "state")),
+                        u8(doc.get("isActive", True)),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+    elif name == "products":
+        price = doc.get("price") if isinstance(doc.get("price"), dict) else {}
+        sku = text(doc.get("sku"))
+        ch.insert_typed(
+            "dim_product",
+            PRODUCT_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        sku or text(doc.get("name")) or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(sku),
+                        nstr(doc.get("name")),
+                        nstr(doc.get("slug")),
+                        nstr(doc.get("type")),
+                        nstr(doc.get("unit")),
+                        nnum(price.get("amount") if isinstance(price, dict) else doc.get("price")),
+                        nstr((price.get("currency") if isinstance(price, dict) else None) or "INR"),
+                        u8(doc.get("isActive", True)),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+    elif name == "users":
+        email = text(doc.get("email"))
+        ch.insert_typed(
+            "dim_user",
+            USER_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        email or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(email),
+                        nstr(doc.get("phone")),
+                        nstr(doc.get("firstName")),
+                        nstr(doc.get("lastName")),
+                        nstr(doc.get("realm")),
+                        nstr(doc.get("status")),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+    elif name == "employees":
+        contact = doc.get("contact") if isinstance(doc.get("contact"), dict) else {}
+        code = text(doc.get("employeeCode"))
+        ch.insert_typed(
+            "dim_employee",
+            EMPLOYEE_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        code or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(code),
+                        nstr(doc.get("firstName")),
+                        nstr(doc.get("lastName")),
+                        nstr(contact.get("email")),
+                        nstr(contact.get("phone")),
+                        nstr(doc.get("status")),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+    elif name == "vendors":
+        ch.insert_typed(
+            "dim_vendor",
+            VENDOR_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        text(doc.get("name")) or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(doc.get("name")),
+                        nstr(doc.get("email")),
+                        nstr(doc.get("phone")),
+                        nstr(doc.get("gstNumber")),
+                        u8(doc.get("isActive", True)),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+    elif name == "invoices":
+        number = text(doc.get("invoiceNumber"))
+        customer_id = oid(doc.get("customerId"))
+        ch.insert_typed(
+            "fact_invoices",
+            INVOICE_COLS,
+            [
+                stamp_row(
+                    [
+                        document_id,
+                        number or document_id[:8],
+                        nstr(tenant_id),
+                        nstr(tenant_display),
+                        nstr(oid(doc.get("orderId"))),
+                        nstr(customer_id),
+                        nstr(lookups.get("customers", customer_id)),
+                        nstr(number),
+                        nstr(doc.get("type")),
+                        nstr(doc.get("status")),
+                        nstr(doc.get("currency") or "INR"),
+                        nnum(doc.get("amountDue")),
+                        nnum(doc.get("amountPaid")),
+                        as_dt(doc.get("createdAt")),
+                        updated,
+                    ],
+                    updated,
+                )
+            ],
+        )
+
+
+def sync_mongo_docs(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
     names = sorted(name for name in db.list_collection_names() if not skip_collection(name))
-    print(f"mongo_docs: {len(names)} collections")
+    print(f"row_data + clickhouse collections: {len(names)}")
+    extra = {"branches", "products", "users", "employees", "vendors", "invoices"}
     for name in names:
         last = wh.get_watermark(f"mongo:{name}")
         query = watermark_filter(last)
         cursor = db[name].find(query).batch_size(200)
-        rows: list[tuple[Any, ...]] = []
+        pg_rows: list[tuple[Any, ...]] = []
+        ch_rows: list[dict[str, Any]] = []
         newest: datetime | None = last
         count = 0
+        loaded = datetime.now(timezone.utc)
         for doc in cursor:
             document_id = oid(doc.get("_id")) or ""
             payload = bson_to_json(doc, lookups)
             if not isinstance(payload, dict):
                 payload = {"value": payload}
-            payload["display_id"] = pick_display_id(doc, document_id)
+            display = pick_display_id(doc, document_id)
+            payload["display_id"] = display
             tenant_id = oid(doc.get("tenantId"))
             tenant_display = lookups.tenant(tenant_id)
             if tenant_display:
                 payload["tenantId_display"] = tenant_display
-            rows.append(
+            created = as_dt(doc.get("createdAt"))
+            updated = as_dt(doc.get("updatedAt"))
+            pg_rows.append(
                 (
-                    name,
                     document_id,
-                    payload.get("display_id"),
+                    display,
                     tenant_id,
                     tenant_display,
-                    as_dt(doc.get("createdAt")),
-                    as_dt(doc.get("updatedAt")),
+                    created,
+                    updated,
                     Json(payload),
                 )
             )
+            ch_rows.append(
+                {
+                    "document_id": document_id,
+                    "display_id": display,
+                    "tenant_id": tenant_id,
+                    "tenant_display_id": tenant_display,
+                    "created_at": created,
+                    "updated_at": updated,
+                    "loaded_at": loaded,
+                    "ver": ver_of(updated, loaded),
+                    "doc": json.dumps(payload, default=str),
+                    "fields": flatten_fields(payload),
+                }
+            )
+            if name in extra:
+                extra_typed(ch, name, doc, lookups)
             count += 1
-            updated = as_dt(doc.get("updatedAt")) or as_dt(doc.get("createdAt"))
-            if updated and (newest is None or updated > newest):
-                newest = updated
-            if len(rows) >= 200:
-                wh.upsert(MONGO_DOC_SQL, rows)
-                rows = []
-        if rows:
-            wh.upsert(MONGO_DOC_SQL, rows)
-        wh.ensure_raw_view(name)
+            watermarked = updated or created
+            if watermarked and (newest is None or watermarked > newest):
+                newest = watermarked
+            if len(pg_rows) >= 200:
+                wh.upsert_row_docs(name, pg_rows)
+                ch.insert_collection(name, ch_rows)
+                pg_rows, ch_rows = [], []
+        if pg_rows:
+            wh.upsert_row_docs(name, pg_rows)
+            ch.insert_collection(name, ch_rows)
         wh.set_watermark(f"mongo:{name}", newest, count)
         wh.commit()
         print(f"mongo:{name}: upserted {count}")
@@ -842,22 +1170,30 @@ def run_once() -> None:
     client = MongoClient(mongo_uri, read_preference=ReadPreference.SECONDARY_PREFERRED)
     db = client[db_name]
     wh = Warehouse(warehouse_url)
+    ch = ClickHouseWarehouse(
+        host=env("CLICKHOUSE_HOST", "clickhouse"),
+        user=env("CLICKHOUSE_USER", "analytics"),
+        password=env("CLICKHOUSE_PASSWORD") or "change_me_clickhouse",
+        database=env("CLICKHOUSE_DB", "khaatapos_data"),
+    )
     started = datetime.now(timezone.utc)
     try:
         client.admin.command("ping")
         print(f"Mongo ping ok · db={db_name} · pii={env('PII_MODE', 'full') or 'full'}")
         wh.ensure_schema()
+        ch.ensure_schema()
         lookups = load_lookups(db)
-        sync_collection(wh, db["tenants"], "tenants", map_tenant(lookups), TENANT_SQL)
-        sync_collection(wh, db["sales_leads"], "sales_leads", map_lead(lookups), LEAD_SQL)
-        sync_collection(wh, db["subscriptions"], "subscriptions", map_subscription(lookups), SUB_SQL)
-        sync_collection(wh, db["customers"], "customers", map_customer(lookups), CUSTOMER_SQL)
-        sync_collection(wh, db["orders"], "orders", map_order(lookups), ORDER_SQL)
-        sync_collection(wh, db["payments"], "payments", map_payment(lookups), PAYMENT_SQL)
-        sync_mongo_docs(wh, db, lookups)
+        sync_collection(wh, ch, db["tenants"], "tenants", map_tenant(lookups))
+        sync_collection(wh, ch, db["sales_leads"], "sales_leads", map_lead(lookups))
+        sync_collection(wh, ch, db["subscriptions"], "subscriptions", map_subscription(lookups))
+        sync_collection(wh, ch, db["customers"], "customers", map_customer(lookups))
+        sync_collection(wh, ch, db["orders"], "orders", map_order(lookups))
+        sync_collection(wh, ch, db["payments"], "payments", map_payment(lookups))
+        sync_mongo_docs(wh, ch, db, lookups)
         print(f"done in {(datetime.now(timezone.utc) - started).total_seconds():.1f}s")
     finally:
         wh.close()
+        ch.close()
         client.close()
 
 

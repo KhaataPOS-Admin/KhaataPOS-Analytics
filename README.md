@@ -1,26 +1,34 @@
 # KhaataPOS analytics
 
-MongoDB Atlas (read-only) → Postgres warehouse → Apache Superset.
-
-This repo is **only** the analytics stack. It is not the POS/ERP app. Run it on the analytics EC2, not on the API server.
+MongoDB Atlas (read-only) → raw Postgres + cleaned ClickHouse → Apache Superset.
 
 ```
-Atlas MongoDB  →  ETL (hourly)  →  Postgres  →  Superset
+Atlas MongoDB
+      │
+      ▼
+   ETL (hourly)
+      │
+      ├── PostgreSQL  db=khaatapos_warehouse  schema=row_data     ← raw JSON tables
+      └── ClickHouse  database=khaatapos_data                     ← typed / formatted
+                      database=system                             ← system.tables, columns, …
 ```
 
-Typed tables (`dim_tenant`, `dim_customer`, `fact_leads`, `fact_orders`, …) keep email/phone in full (`PII_MODE=full`) and a `display_id` next to every Mongo id (`slug`, `CUST-00042`, `ORD-…`).
+SQL Lab:
 
-Every other Mongo collection lands in `mongo_docs` (JSONB) plus a view `raw_<collection>` (example: `raw_products`, `raw_users`). OTP collections and password/token fields are skipped. After each ETL run, SQL Lab → `SELECT * FROM v_mongo_collections`.
+1. **PostgreSQL row_data** → schema `row_data` → one table per Mongo collection (`orders`, `customers`, `products`, …). Column `doc` is the raw JSONB.
+2. **ClickHouse khaatapos_data** → `dim_*`, `fact_*`, plus the same collection names with flattened columns + `display_id`.
+3. **ClickHouse system** → `system.tables`, `system.databases`, `system.columns`, `system.parts`.
 
-Daily dashboard is created automatically: **Dashboards → KhaataPOS Daily** (`/superset/dashboard/daily/`). It shows today's leads, unpaid ₹2 signups, trials, paid shops, GMV, carts, payments, and ETL health (IST).
+Daily dashboard: **Dashboards → KhaataPOS Daily**.
 
-Clone:
+ClickHouse + Postgres + Superset on one box needs RAM. Prefer **t3.large (8 GB)** in Mumbai. This process uses about 35% of instance RAM for ClickHouse.
+
+Never commit `.env`. Add `CLICKHOUSE_PASSWORD` to the existing `.env` on EC2, then:
 
 ```bash
-git clone https://github.com/khaatapos/KhaataPOS-Analytics.git
-cd KhaataPOS-Analytics
+cd ~/KhaataPOS-Analytics
+git pull
+echo 'CLICKHOUSE_PASSWORD=change_me_clickhouse' >> .env   # only if the line is missing
+docker compose up -d --build --force-recreate
+docker compose logs -f etl
 ```
-
-Never commit `.env`. Copy from `.env.example`.
-
-See the Ubuntu steps after push: Docker install, `.env`, `docker compose up`, then open Superset on port 8088 (security group: your IP only).

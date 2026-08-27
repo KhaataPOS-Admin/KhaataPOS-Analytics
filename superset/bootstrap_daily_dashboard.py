@@ -8,11 +8,13 @@ import time
 from urllib.parse import quote_plus
 from uuid import uuid4
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect
 
 
 DASH_SLUG = "daily"
-DB_NAME = "KhaataPOS Warehouse"
+CH_DB_NAME = "ClickHouse khaatapos_data"
+PG_DB_NAME = "PostgreSQL row_data"
+SYS_DB_NAME = "ClickHouse system"
 VIEWS = (
     "v_daily_kpis",
     "v_open_leads",
@@ -26,27 +28,42 @@ VIEWS = (
 )
 
 
-def warehouse_uri() -> str:
-    explicit = os.environ.get("WAREHOUSE_SQLALCHEMY_URI", "").strip()
-    if explicit:
-        return explicit
+def postgres_uri() -> str:
     user = os.environ.get("POSTGRES_USER", "analytics")
     password = quote_plus(os.environ.get("POSTGRES_PASSWORD", ""))
     return f"postgresql+psycopg2://{user}:{password}@postgres:5432/khaatapos_warehouse"
 
 
-def wait_for_views(uri: str) -> None:
-    engine = create_engine(uri)
-    for attempt in range(45):
+def clickhouse_uri(database: str) -> str:
+    user = os.environ.get("CLICKHOUSE_USER", "analytics")
+    password = quote_plus(os.environ.get("CLICKHOUSE_PASSWORD", ""))
+    return f"clickhousedb://{user}:{password}@clickhouse:8123/{database}"
+
+
+def wait_for_clickhouse() -> None:
+    import clickhouse_connect
+
+    user = os.environ.get("CLICKHOUSE_USER", "analytics")
+    password = os.environ.get("CLICKHOUSE_PASSWORD", "")
+    last = None
+    for attempt in range(60):
         try:
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1 FROM v_daily_kpis"))
-            print("warehouse daily views ready")
+            client = clickhouse_connect.get_client(
+                host="clickhouse",
+                port=8123,
+                username=user,
+                password=password,
+                database="khaatapos_data",
+            )
+            client.query("SELECT 1 FROM v_daily_kpis")
+            client.close()
+            print("clickhouse daily views ready")
             return
         except Exception as exc:
-            print(f"waiting for daily views ({attempt + 1}/45): {exc}")
-            time.sleep(2)
-    raise SystemExit("v_daily_kpis not ready — start ETL first")
+            last = exc
+            print(f"waiting for ClickHouse views ({attempt + 1}/60): {exc}")
+            time.sleep(3)
+    raise SystemExit(f"v_daily_kpis not ready in ClickHouse: {last}")
 
 
 def max_metric(column: str, label: str) -> dict:
@@ -129,8 +146,10 @@ def build_positions(rows: list[list[tuple[object, int, int]]]) -> str:
 
 
 def main() -> None:
-    uri = warehouse_uri()
-    wait_for_views(uri)
+    wait_for_clickhouse()
+    ch_uri = clickhouse_uri("khaatapos_data")
+    pg_uri = postgres_uri()
+    sys_uri = clickhouse_uri("system")
 
     from superset.app import create_app
 
@@ -146,16 +165,24 @@ def main() -> None:
         admin_name = os.environ.get("SUPERSET_ADMIN_USERNAME", "admin")
         admin = db.session.query(User).filter_by(username=admin_name).one()
 
-        database = db.session.query(Database).filter_by(database_name=DB_NAME).one_or_none()
-        if database is None:
-            database = Database(database_name=DB_NAME)
-            db.session.add(database)
-        database.set_sqlalchemy_uri(uri)
-        database.expose_in_sqllab = True
-        database.allow_run_async = False
-        db.session.flush()
+        def upsert_db(name: str, uri: str) -> Database:
+            obj = db.session.query(Database).filter_by(database_name=name).one_or_none()
+            if obj is None:
+                obj = Database(database_name=name)
+                db.session.add(obj)
+            obj.set_sqlalchemy_uri(uri)
+            obj.expose_in_sqllab = True
+            obj.allow_run_async = False
+            db.session.flush()
+            return obj
 
-        engine = create_engine(uri)
+        upsert_db(PG_DB_NAME, pg_uri)
+        upsert_db(SYS_DB_NAME, sys_uri)
+        # keep old name pointing at ClickHouse so previous charts don't die
+        upsert_db("KhaataPOS Warehouse", ch_uri)
+        database = upsert_db(CH_DB_NAME, ch_uri)
+
+        engine = create_engine(ch_uri)
         inspector = inspect(engine)
 
         def dataset(table_name: str) -> SqlaTable:
@@ -165,11 +192,19 @@ def main() -> None:
                 .one_or_none()
             )
             if table is None:
-                table = SqlaTable(table_name=table_name, schema="public", database=database)
+                table = SqlaTable(table_name=table_name, schema="khaatapos_data", database=database)
                 db.session.add(table)
                 db.session.flush()
             existing = {col.column_name for col in table.columns}
-            for col in inspector.get_columns(table_name, schema="public"):
+            columns = []
+            try:
+                columns = inspector.get_columns(table_name, schema="khaatapos_data")
+            except Exception:
+                try:
+                    columns = inspector.get_columns(table_name)
+                except Exception as exc:
+                    print(f"could not inspect {table_name}: {exc}")
+            for col in columns:
                 name = col["name"]
                 col_type = str(col["type"])
                 is_dttm = "DATE" in col_type.upper() or "TIME" in col_type.upper()
