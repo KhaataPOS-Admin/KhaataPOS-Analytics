@@ -30,7 +30,8 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     volumes:
       - warehouse_ch:/var/lib/clickhouse
-      - ./clickhouse/config.d:/etc/clickhouse-server/config.d:ro
+      - ./clickhouse/config.d/memory.xml:/etc/clickhouse-server/config.d/khaata-memory.xml:ro
+      - ./clickhouse/config.d/listen.xml:/etc/clickhouse-server/config.d/khaata-listen.xml:ro
     ports:
       - '127.0.0.1:8123:8123'
       - '127.0.0.1:9000:9000'
