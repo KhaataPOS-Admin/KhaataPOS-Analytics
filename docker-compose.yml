@@ -58,6 +58,7 @@ services:
       redis:
         condition: service_healthy
       etl:
+        condition: service_started
 
 volumes:
   warehouse_pg:
