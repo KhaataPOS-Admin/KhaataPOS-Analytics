@@ -1,0 +1,60 @@
+name: khaatapos-analytics
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-analytics}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: postgres
+    volumes:
+      - warehouse_pg:/var/lib/postgresql/data
+      - ./sql/init-postgres.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
+      - ./sql/warehouse.sql:/sql/warehouse.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $$POSTGRES_USER -d postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    ports:
+      - '127.0.0.1:5433:5432'
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  etl:
+    build: ./etl
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      WAREHOUSE_URL: postgresql://${POSTGRES_USER:-analytics}:${POSTGRES_PASSWORD}@postgres:5432/khaatapos_warehouse
+      ETL_ONCE: '0'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  superset:
+    build: ./superset
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SUPERSET_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-analytics}:${POSTGRES_PASSWORD}@postgres:5432/superset
+      REDIS_HOST: redis
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+    ports:
+      - '8088:8088'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  warehouse_pg:
