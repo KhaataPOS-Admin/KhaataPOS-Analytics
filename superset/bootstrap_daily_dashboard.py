@@ -25,6 +25,8 @@ VIEWS = (
     "v_etl_health",
     "v_order_dropoff",
     "v_saas_funnel",
+    "v_register_funnel",
+    "v_register_dropoffs",
 )
 
 
@@ -333,8 +335,38 @@ def main() -> None:
                     "business_type",
                     "plan_slug",
                     "status",
+                    "source",
+                    "last_step_label",
                     "message",
                     "created_at",
+                ],
+            ),
+        )
+        register_funnel = upsert_slice(
+            "Daily · Register funnel",
+            "table",
+            datasets["v_register_funnel"],
+            table_params(
+                datasets["v_register_funnel"].id,
+                ["last_step", "last_step_label", "reached", "drop_off", "converted"],
+                10,
+            ),
+        )
+        register_dropoffs = upsert_slice(
+            "Daily · Register drop-offs",
+            "table",
+            datasets["v_register_dropoffs"],
+            table_params(
+                datasets["v_register_dropoffs"].id,
+                [
+                    "name",
+                    "email",
+                    "phone",
+                    "company_name",
+                    "last_step_label",
+                    "plan_slug",
+                    "status",
+                    "updated_at",
                 ],
             ),
         )
@@ -416,6 +448,8 @@ def main() -> None:
             gmv_days,
             dropoff,
             lead_table,
+            register_funnel,
+            register_dropoffs,
             unpaid_table,
             stuck,
             pays,
@@ -434,6 +468,7 @@ def main() -> None:
                 [(leads_today, 2, 12), (open_leads_n, 2, 12), (unpaid2, 2, 12), (trials, 2, 12), (paid, 2, 12), (gmv, 2, 12)],
                 [(glance, 12, 14)],
                 [(gmv_days, 6, 18), (dropoff, 6, 18)],
+                [(register_funnel, 5, 16), (register_dropoffs, 7, 22)],
                 [(lead_table, 12, 22)],
                 [(unpaid_table, 6, 20), (stuck, 6, 20)],
                 [(pays, 6, 18), (etl, 6, 18)],

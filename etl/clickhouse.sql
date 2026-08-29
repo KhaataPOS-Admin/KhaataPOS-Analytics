@@ -171,6 +171,10 @@ CREATE TABLE IF NOT EXISTS khaatapos_data.fact_leads
   status String,
   message String,
   message_present UInt8,
+  source String,
+  last_step Int8,
+  last_step_label String,
+  converted UInt8,
   created_at Nullable(DateTime64(3, 'UTC')),
   updated_at Nullable(DateTime64(3, 'UTC')),
   loaded_at DateTime64(3, 'UTC'),
@@ -178,6 +182,11 @@ CREATE TABLE IF NOT EXISTS khaatapos_data.fact_leads
 )
 ENGINE = ReplacingMergeTree(ver)
 ORDER BY lead_id;
+
+ALTER TABLE khaatapos_data.fact_leads ADD COLUMN IF NOT EXISTS source String DEFAULT 'contact';
+ALTER TABLE khaatapos_data.fact_leads ADD COLUMN IF NOT EXISTS last_step Int8 DEFAULT -1;
+ALTER TABLE khaatapos_data.fact_leads ADD COLUMN IF NOT EXISTS last_step_label String DEFAULT '';
+ALTER TABLE khaatapos_data.fact_leads ADD COLUMN IF NOT EXISTS converted UInt8 DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS khaatapos_data.fact_subscriptions
 (
@@ -318,7 +327,7 @@ SELECT
   (SELECT count() FROM khaatapos_data.fact_payments FINAL WHERE toDate(created_at, 'Asia/Kolkata') = toDate(now('Asia/Kolkata')) AND status IN ('failed', 'cancelled', 'expired')) AS payments_failed_today;
 
 CREATE OR REPLACE VIEW khaatapos_data.v_open_leads AS
-SELECT display_id, name, email, phone, company_name, business_type, plan_slug, status, message, created_at
+SELECT display_id, name, email, phone, company_name, business_type, plan_slug, status, source, last_step, last_step_label, converted, message, created_at
 FROM khaatapos_data.fact_leads FINAL
 WHERE status = 'open';
 
@@ -357,9 +366,38 @@ CREATE OR REPLACE VIEW khaatapos_data.v_saas_funnel AS
 SELECT
   (SELECT count() FROM khaatapos_data.fact_leads FINAL) AS contact_form_leads,
   (SELECT count() FROM khaatapos_data.fact_leads FINAL WHERE status = 'open') AS open_leads,
+  (SELECT count() FROM khaatapos_data.fact_leads FINAL WHERE source = 'register' AND converted = 0) AS register_dropoffs,
   (SELECT count() FROM khaatapos_data.dim_tenant FINAL WHERE self_serve = 1 AND trial_mandate_status != 'succeeded') AS unpaid_rupee2_signups,
   (SELECT count() FROM khaatapos_data.fact_subscriptions FINAL WHERE status = 'trial') AS active_trials,
   (SELECT count() FROM khaatapos_data.fact_subscriptions FINAL WHERE status = 'active') AS paid_subscriptions;
+
+CREATE OR REPLACE VIEW khaatapos_data.v_register_funnel AS
+SELECT
+  last_step,
+  last_step_label,
+  count() AS reached,
+  countIf(converted = 0 AND status = 'open') AS drop_off,
+  countIf(converted = 1) AS converted
+FROM khaatapos_data.fact_leads FINAL
+WHERE source = 'register'
+GROUP BY last_step, last_step_label;
+
+CREATE OR REPLACE VIEW khaatapos_data.v_register_dropoffs AS
+SELECT
+  display_id,
+  name,
+  email,
+  phone,
+  company_name,
+  business_type,
+  plan_slug,
+  last_step,
+  last_step_label,
+  status,
+  created_at,
+  updated_at
+FROM khaatapos_data.fact_leads FINAL
+WHERE source = 'register' AND converted = 0;
 
 CREATE OR REPLACE VIEW khaatapos_data.v_etl_health AS
 SELECT

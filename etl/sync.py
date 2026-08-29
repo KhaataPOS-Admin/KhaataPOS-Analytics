@@ -475,6 +475,7 @@ CUSTOMER_COLS = [
 LEAD_COLS = [
     "lead_id", "display_id", "name", "email", "email_domain", "phone", "phone_masked",
     "company_name", "business_type", "plan_slug", "status", "message", "message_present",
+    "source", "last_step", "last_step_label", "converted",
     "created_at", "updated_at", "loaded_at", "ver",
 ]
 SUB_COLS = [
@@ -635,9 +636,10 @@ def flush_typed(
                     [
                         nstr(r[0]), nstr(r[1]), nstr(r[2]), nstr(r[3]), nstr(r[4]), nstr(r[5]),
                         nstr(r[6]), nstr(r[7]), nstr(r[8]), nstr(r[9]), nstr(r[10]), nstr(r[11]),
-                        u8(r[12]), ch_dt(r[13]), ch_dt(r[14]),
+                        u8(r[12]), nstr(r[13]), int(r[14] if r[14] is not None else -1),
+                        nstr(r[15]), u8(r[16]), ch_dt(r[17]), ch_dt(r[18]),
                     ],
-                    ch_dt(r[14]),
+                    ch_dt(r[18]),
                 )
                 for r in rows
             ],
@@ -782,6 +784,8 @@ def map_lead(_lookups: Lookups):
         email = text(doc.get("email"))
         phone = text(doc.get("phone"))
         message = text(doc.get("message"))
+        last_step = doc.get("lastStep")
+        converted = bool(doc.get("convertedAt"))
         return (
             lead_id,
             email or text(doc.get("name")) or lead_id[:8],
@@ -796,6 +800,10 @@ def map_lead(_lookups: Lookups):
             doc.get("status") or "open",
             message if pii_full() else None,
             bool(message),
+            text(doc.get("source")) or "contact",
+            int(last_step) if last_step is not None else -1,
+            text(doc.get("lastStepLabel")),
+            converted,
             as_dt(doc.get("createdAt")),
             as_dt(doc.get("updatedAt")),
         )
