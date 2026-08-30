@@ -288,76 +288,16 @@ class Warehouse:
                         (name,),
                     )
                 print(f"migrated public.mongo_docs → row_data ({len(names)} tables)")
-            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v6",))
+            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v7",))
             if not cur.fetchone():
-                cur.execute(
-                    """
-                    DELETE FROM ops.etl_watermarks
-                    WHERE collection_name LIKE 'mongo:%'
-                    """
-                )
+                cur.execute("DELETE FROM ops.etl_watermarks WHERE collection_name LIKE 'mongo:%'")
                 cur.execute(
                     """
                     INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
-                    VALUES ('schema:v6', now(), now(), 0)
+                    VALUES ('schema:v7', now(), now(), 0)
                     """
                 )
-                print("reset mongo:* watermarks — legacy flat tables will rebuild (schema:v6)")
-            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v5",))
-            if not cur.fetchone():
-                cur.execute(
-                    """
-                    DELETE FROM ops.etl_watermarks
-                    WHERE collection_name LIKE 'mongo:%'
-                    """
-                )
-                cur.execute(
-                    """
-                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
-                    VALUES ('schema:v5', now(), now(), 0)
-                    """
-                )
-                print("reset mongo:* watermarks for matrix-format resync (schema:v5)")
-            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v4",))
-            if not cur.fetchone():
-                cur.execute(
-                    """
-                    DELETE FROM ops.etl_watermarks
-                    WHERE collection_name LIKE 'mongo:%'
-                    """
-                )
-                cur.execute(
-                    """
-                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
-                    VALUES ('schema:v4', now(), now(), 0)
-                    """
-                )
-                print("reset mongo:* watermarks for flattened column resync (schema:v4)")
-            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v3",))
-            if not cur.fetchone():
-                cur.execute(
-                    """
-                    DELETE FROM ops.etl_watermarks
-                    WHERE collection_name = ANY(%s)
-                    """,
-                    (
-                        [
-                            "tenants",
-                            "sales_leads",
-                            "subscriptions",
-                            "customers",
-                            "orders",
-                            "payments",
-                        ],
-                    ),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
-                    VALUES ('schema:v3', now(), now(), 0)
-                    """
-                )
-                print("reset watermarks for ClickHouse / row_data backfill")
+                print("reset mongo:* watermarks for matrix flat resync (schema:v7)")
         self.conn.commit()
         print("postgres row_data schema ensured")
 
@@ -1165,6 +1105,17 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
         print(f"flat:{name}: upserted {count}")
 
 
+def run_typed_sync(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
+    """Curated dim_/fact_ tables for Superset dashboards (optional)."""
+    sync_collection(wh, ch, db["tenants"], "tenants", map_tenant(lookups))
+    sync_collection(wh, ch, db["sales_leads"], "sales_leads", map_lead(lookups))
+    sync_collection(wh, ch, db["subscriptions"], "subscriptions", map_subscription(lookups))
+    sync_collection(wh, ch, db["customers"], "customers", map_customer(lookups))
+    sync_collection(wh, ch, db["orders"], "orders", map_order(lookups))
+    sync_collection(wh, ch, db["payments"], "payments", map_payment(lookups))
+    sync_typed_extras(wh, ch, db, lookups)
+
+
 def run_once() -> None:
     mongo_uri = env("MONGODB_URI")
     warehouse_url = env("WAREHOUSE_URL")
@@ -1188,14 +1139,11 @@ def run_once() -> None:
         wh.ensure_schema()
         ch.ensure_schema()
         lookups = load_lookups(db, skip=skip_collection)
-        sync_collection(wh, ch, db["tenants"], "tenants", map_tenant(lookups))
-        sync_collection(wh, ch, db["sales_leads"], "sales_leads", map_lead(lookups))
-        sync_collection(wh, ch, db["subscriptions"], "subscriptions", map_subscription(lookups))
-        sync_collection(wh, ch, db["customers"], "customers", map_customer(lookups))
-        sync_collection(wh, ch, db["orders"], "orders", map_order(lookups))
-        sync_collection(wh, ch, db["payments"], "payments", map_payment(lookups))
-        sync_typed_extras(wh, ch, db, lookups)
         sync_flat_collections(wh, ch, db, lookups)
+        try:
+            run_typed_sync(wh, ch, db, lookups)
+        except Exception as exc:
+            print(f"typed sync warn (flat sync already done): {exc}")
         print(f"done in {(datetime.now(timezone.utc) - started).total_seconds():.1f}s")
     finally:
         wh.close()

@@ -377,7 +377,7 @@ SELECT
   last_step_label,
   count() AS reached,
   countIf(converted = 0 AND status = 'open') AS drop_off,
-  countIf(converted = 1) AS converted
+  countIf(converted = 1) AS converted_count
 FROM khaatapos_data.fact_leads FINAL
 WHERE source = 'register'
 GROUP BY last_step, last_step_label;

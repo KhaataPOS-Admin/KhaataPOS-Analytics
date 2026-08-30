@@ -1,4 +1,4 @@
-"""ClickHouse flat collection tables — matrix format (_id, display_id, camelCase fields)."""
+"""ClickHouse warehouse — matrix-format flat tables (_id, display_id, camelCase)."""
 
 from __future__ import annotations
 
@@ -11,14 +11,10 @@ from typing import Any
 
 import clickhouse_connect
 
-from transform import resolve_business_display_id
-
 SAFE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
-
 SYSTEM_COLS = {"loaded_at", "ver"}
-
-# Old ETL schemas we must not keep (fixed snake_case + doc blob).
 LEGACY_FLAT_MARKERS = frozenset({"doc", "document_id"})
+CURATED_PREFIXES = ("dim_", "fact_", "v_")
 
 
 def is_legacy_flat_table(col_names: set[str]) -> bool:
@@ -34,9 +30,7 @@ def is_legacy_flat_table(col_names: set[str]) -> bool:
 
 
 def s(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value)
+    return "" if value is None else str(value)
 
 
 def u8(value: Any) -> int:
@@ -136,24 +130,38 @@ class ClickHouseWarehouse:
             raise SystemExit(f"ClickHouse is not reachable: {last_exc}")
 
     def ensure_schema(self) -> None:
-        self.client.command("CREATE DATABASE IF NOT EXISTS khaatapos_data")
-        sql = Path(__file__).with_name("clickhouse.sql").read_text(encoding="utf-8")
-        statements = [part.strip() for part in sql.split(";") if part.strip() and not part.strip().startswith("--")]
+        self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database}")
+        sql_path = Path(__file__).with_name("clickhouse.sql")
+        statements = [
+            part.strip()
+            for part in sql_path.read_text(encoding="utf-8").split(";")
+            if part.strip() and not part.strip().startswith("--")
+        ]
+        ok, warn = 0, 0
         for stmt in statements:
             if stmt.upper().startswith("CREATE DATABASE"):
                 continue
-            self.client.command(stmt)
-        print("clickhouse schema ensured")
+            try:
+                self.client.command(stmt)
+                ok += 1
+            except Exception as exc:
+                warn += 1
+                preview = stmt.split("\n", 1)[0][:80]
+                print(f"clickhouse schema warn ({preview}): {exc}")
+        print(f"clickhouse schema ensured · ok={ok} warn={warn}")
+
+    def is_curated_table(self, name: str) -> bool:
+        return any(name.startswith(prefix) for prefix in CURATED_PREFIXES)
 
     def ensure_collection_table(self, name: str) -> None:
-        if not SAFE.match(name):
+        if not SAFE.match(name) or self.is_curated_table(name):
             return
         try:
             rows = self.client.query(f"DESCRIBE TABLE {self.database}.{name}").result_rows
             col_names = {str(row[0]) for row in rows}
             if is_legacy_flat_table(col_names):
                 self.client.command(f"DROP TABLE IF EXISTS {self.database}.{name}")
-                print(f"rebuilt {name}: dropped legacy schema (doc/document_id/snake_case)")
+                print(f"rebuilt {name}: dropped legacy schema")
         except Exception:
             pass
         self.client.command(
@@ -171,14 +179,20 @@ class ClickHouseWarehouse:
         )
 
     def prepare_flat_collections(self, names: list[str]) -> None:
+        rebuilt = 0
         for name in names:
+            if not SAFE.match(name):
+                continue
+            try:
+                rows = self.client.query(f"DESCRIBE TABLE {self.database}.{name}").result_rows
+                col_names = {str(row[0]) for row in rows}
+                if is_legacy_flat_table(col_names):
+                    self.client.command(f"DROP TABLE IF EXISTS {self.database}.{name}")
+                    rebuilt += 1
+            except Exception:
+                pass
             self.ensure_collection_table(name)
-        print(f"prepared {len(names)} flat clickhouse tables")
-
-    def insert_typed(self, table: str, column_names: list[str], rows: list[list[Any]]) -> None:
-        if not rows:
-            return
-        self.client.insert(table, rows, column_names=column_names, database=self.database)
+        print(f"prepared {len(names)} flat tables · rebuilt={rebuilt}")
 
     def _ensure_column(self, table: str, column: str, ch_type: str) -> None:
         if column in SYSTEM_COLS or not SAFE.match(column):
@@ -186,6 +200,10 @@ class ClickHouseWarehouse:
         self.client.command(
             f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
         )
+
+    def insert_typed(self, table: str, column_names: list[str], rows: list[list[Any]]) -> None:
+        if rows:
+            self.client.insert(table, rows, column_names=column_names, database=self.database)
 
     def insert_collection(self, name: str, rows: list[dict[str, Any]]) -> None:
         if not rows or not SAFE.match(name):
