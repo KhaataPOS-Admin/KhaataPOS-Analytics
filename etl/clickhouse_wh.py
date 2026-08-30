@@ -1,4 +1,4 @@
-"""ClickHouse cleaned warehouse: typed facts + one formatted table per Mongo collection."""
+"""ClickHouse warehouse: typed facts + flattened collection tables (no raw doc blob)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from typing import Any
 import clickhouse_connect
 
 SAFE = re.compile(r"^[a-z][a-z0-9_]{0,50}$")
-CAMEL = re.compile(r"(?<!^)(?=[A-Z])")
 
 IDENTITY = {
     "document_id",
@@ -23,19 +22,7 @@ IDENTITY = {
     "updated_at",
     "loaded_at",
     "ver",
-    "doc",
-    "_id",
 }
-
-
-def snake(name: str) -> str:
-    value = CAMEL.sub("_", name).replace("__", "_").lower()
-    value = re.sub(r"[^a-z0-9_]", "_", value).strip("_")
-    if not value:
-        return "field"
-    if value[0].isdigit():
-        value = f"f_{value}"
-    return value[:60]
 
 
 def s(value: Any) -> str:
@@ -60,7 +47,52 @@ def ch_dt(value: Any) -> datetime | None:
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            return None
     return None
+
+
+def infer_ch_type(value: Any) -> str:
+    if isinstance(value, bool):
+        return "Nullable(UInt8)"
+    if isinstance(value, datetime):
+        return "Nullable(DateTime64(3, 'UTC'))"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "Nullable(Int64)"
+    if isinstance(value, float):
+        return "Nullable(Float64)"
+    return "Nullable(String)"
+
+
+def coerce_value(value: Any, ch_type: str) -> Any:
+    if value is None:
+        return None
+    if "DateTime" in ch_type:
+        return ch_dt(value)
+    if ch_type == "Nullable(UInt8)":
+        return u8(value)
+    if ch_type == "Nullable(Int64)":
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    if ch_type == "Nullable(Float64)":
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, default=str)
+    return str(value)
 
 
 class ClickHouseWarehouse:
@@ -103,10 +135,6 @@ class ClickHouseWarehouse:
             if stmt.upper().startswith("CREATE DATABASE"):
                 continue
             self.client.command(stmt)
-        try:
-            self.client.command("GRANT SELECT ON system.* TO CURRENT_USER")
-        except Exception as exc:
-            print(f"system grant skipped: {exc}")
         print("clickhouse schema ensured")
 
     def ensure_collection_table(self, name: str) -> None:
@@ -123,15 +151,20 @@ class ClickHouseWarehouse:
               created_at Nullable(DateTime64(3, 'UTC')),
               updated_at Nullable(DateTime64(3, 'UTC')),
               loaded_at DateTime64(3, 'UTC'),
-              ver UInt64,
-              doc String
+              ver UInt64
             )
             ENGINE = ReplacingMergeTree(ver)
             ORDER BY document_id
             """
         )
+        try:
+            self.client.command(f"ALTER TABLE {self.database}.{name} DROP COLUMN IF EXISTS doc")
+        except Exception as exc:
+            print(f"drop doc column skipped for {name}: {exc}")
 
     def _ensure_column(self, table: str, column: str, ch_type: str) -> None:
+        if column in IDENTITY or not re.match(r"^[a-z][a-z0-9_]*$", column):
+            return
         self.client.command(
             f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
         )
@@ -157,29 +190,21 @@ class ClickHouseWarehouse:
                 "updated_at": ch_dt(row.get("updated_at")),
                 "loaded_at": ch_dt(row.get("loaded_at")) or datetime.now(timezone.utc),
                 "ver": int(row.get("ver") or 0),
-                "doc": row.get("doc") or "{}",
             }
             payload = row.get("fields") or {}
             if isinstance(payload, dict):
                 for key, value in payload.items():
-                    col = snake(str(key))
+                    col = str(key)
                     if col in IDENTITY or not re.match(r"^[a-z][a-z0-9_]*$", col):
                         continue
-                    if isinstance(value, bool):
-                        extra_cols.setdefault(col, "Nullable(UInt8)")
-                        out[col] = u8(value)
-                    elif isinstance(value, datetime):
-                        extra_cols.setdefault(col, "Nullable(DateTime64(3, 'UTC'))")
-                        out[col] = ch_dt(value)
-                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                        extra_cols.setdefault(col, "Nullable(Float64)")
-                        out[col] = float(value)
-                    elif isinstance(value, str):
-                        extra_cols.setdefault(col, "Nullable(String)")
-                        out[col] = value
+                    ch_type = infer_ch_type(value)
+                    extra_cols.setdefault(col, ch_type)
+                    out[col] = coerce_value(value, ch_type)
             prepared.append(out)
+
         for col, ch_type in extra_cols.items():
             self._ensure_column(name, col, ch_type)
+
         columns = list(prepared[0].keys())
         for row in prepared[1:]:
             for col in columns:
@@ -187,30 +212,14 @@ class ClickHouseWarehouse:
             for col in row:
                 if col not in columns:
                     columns.append(col)
-                    extra_cols.setdefault(col, "Nullable(String)")
-                    self._ensure_column(name, col, extra_cols[col])
+                    ch_type = extra_cols.get(col, "Nullable(String)")
+                    extra_cols.setdefault(col, ch_type)
+                    self._ensure_column(name, col, ch_type)
                     for prev in prepared:
                         prev.setdefault(col, None)
+
         values = [[row.get(col) for col in columns] for row in prepared]
         self.client.insert(name, values, column_names=columns, database=self.database)
 
     def close(self) -> None:
         self.client.close()
-
-
-def flatten_fields(payload: dict[str, Any]) -> dict[str, Any]:
-    fields: dict[str, Any] = {}
-    for key, value in payload.items():
-        if key in {"_id", "display_id", "doc"}:
-            continue
-        if isinstance(value, (str, int, float, bool, datetime)):
-            fields[key] = value
-        elif value is None:
-            continue
-        elif isinstance(value, list):
-            fields[key] = json.dumps(value, default=str)
-        elif isinstance(value, dict):
-            fields[key] = json.dumps(value, default=str)
-        else:
-            fields[key] = str(value)
-    return fields

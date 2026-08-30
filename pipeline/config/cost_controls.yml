@@ -1,0 +1,18 @@
+mongodb:
+  read_preference: secondaryPreferred
+  max_pool_size: 2
+  never_full_scan: true
+  prefer_index_bounded_sample: true
+  skip_system_collections: true
+athena:
+  forbid_select_star_in_superset: true
+  result_reuse_minutes: 60
+  curated_views_only: true
+compute:
+  always_on_ec2: false
+  always_on_emr: false
+  always_on_glue: false
+  preferred: scheduled_batch
+sync:
+  default_mode: incremental
+  default_schedule: "0 */6 * * *"

@@ -1,0 +1,8 @@
+# Metric formulas are only listed when source fields are confirmed.
+# After live discovery, copy confirmed expressions into Superset.
+
+unconfirmed_until_discovery:
+  total_sales: SUM(grand_total) on fact_orders
+  average_order_value: SUM(grand_total) / NULLIF(COUNT(DISTINCT order_id), 0)
+  total_discounts: SUM(discount_amount) — only if discount_amount exists
+  total_tax: SUM(tax_amount) — only if tax_amount exists

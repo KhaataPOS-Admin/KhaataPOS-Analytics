@@ -1,0 +1,33 @@
+source_collection,analytics_table,source_field,analytics_column,data_type,nullable,nested_path,description,classification,sensitive,primary_key,foreign_key,tenant_field,incremental_field,transformation_rule
+customers,dim_customers,address,address,json,0.0,,Needs business confirmation,dimension,pii_candidate,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,address.city,address_city,string,0.0,address.city,Needs business confirmation,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,address.country,address_country,string,0.0,address.country,Needs business confirmation,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,address.state,address_state,string,0.0,address.state,Needs business confirmation,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,createdAt,created_at,timestamp,0.0,,Record creation timestamp (UTC),dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,customerCode,customer_display_id,string,0.0,,Business-facing customer code,dimension,ok,False,True,False,False,snake_case+type_normalize
+customers,dim_customers,_id,customer_id,string,0.0,,MongoDB document identifier,dimension,ok,True,False,False,False,objectid_to_string
+customers,dim_customers,deletedAt,deleted_at,string,100.0,,Soft-delete timestamp; null means the row is active,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,email,email,string,0.0,,Customer email (PII candidate),dimension,pii_candidate,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,name,name,string,0.0,,Customer display name,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,passwordHash,password_hash,string,0.0,,Needs business confirmation,dimension,never,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,phone,phone,string,0.0,,Customer phone (PII candidate),dimension,pii_candidate,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,status,status,string,0.0,,Business status of the record,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,tags,tags,array,0.0,,Needs business confirmation,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,tenantId,tenant_id,string,0.0,,Owning tenant (shop) identifier,dimension,ok,False,False,True,False,objectid_to_string
+customers,dim_customers,totalSpent,total_spent,decimal,0.0,,Needs business confirmation,dimension,ok,False,False,False,False,snake_case+type_normalize
+customers,dim_customers,updatedAt,updated_at,timestamp,0.0,,Record last-update timestamp (UTC),dimension,ok,False,False,False,True,snake_case+type_normalize
+orders,fact_orders,createdAt,created_at,timestamp,0.0,,Record creation timestamp (UTC),fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,customerId,customer_id,string,0.0,,Customer identifier,fact,ok,False,True,False,False,objectid_to_string
+orders,fact_orders,grandTotal,grand_total,integer,0.0,,Order grand total including tax,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,items,items,array,0.0,,Needs business confirmation,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,items.[].price,items_unnamed_price,integer,0.0,items.[].price,Needs business confirmation,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,items.[].productId,items_unnamed_product_id,string,0.0,items.[].productId,Needs business confirmation,fact,ok,False,True,False,False,objectid_to_string
+orders,fact_orders,items.[].quantity,items_unnamed_quantity,integer,0.0,items.[].quantity,Needs business confirmation,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,orderNumber,order_display_id,string,0.0,,Business-facing order number,fact,ok,False,True,False,False,snake_case+type_normalize
+orders,fact_orders,_id,order_id,string,0.0,,MongoDB document identifier,fact,ok,True,False,False,False,objectid_to_string
+orders,fact_orders,status,status,string,0.0,,Business status of the record,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,subtotal,subtotal,integer,0.0,,Order subtotal before tax and fees,fact,ok,False,False,False,False,snake_case+type_normalize
+orders,fact_orders,tenantId,tenant_id,string,0.0,,Owning tenant (shop) identifier,fact,ok,False,False,True,False,objectid_to_string
+orders,fact_orders,updatedAt,updated_at,timestamp,0.0,,Record last-update timestamp (UTC),fact,ok,False,False,False,True,snake_case+type_normalize
+customer_portal_otps,excl_customer_portal_otps,_id,customer_portal_otp_id,string,0.0,,MongoDB document identifier,operational,ok,True,False,False,False,objectid_to_string
+customer_portal_otps,excl_customer_portal_otps,otp,otp,string,0.0,,Needs business confirmation,operational,never,False,False,False,False,snake_case+type_normalize

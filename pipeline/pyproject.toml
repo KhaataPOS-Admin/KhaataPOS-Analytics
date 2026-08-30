@@ -1,0 +1,11 @@
+[project]
+name = "khaatapos-analytics-discovery"
+version = "0.1.0"
+description = "Read-only MongoDB schema discovery for the KhaataPOS Athena/Superset warehouse"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

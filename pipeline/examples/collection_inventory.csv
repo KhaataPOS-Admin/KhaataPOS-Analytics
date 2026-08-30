@@ -1,0 +1,4 @@
+collection,estimated_documents,sample_count,sample_strategy,classification,priority,analytics_table,tenant_scoped,incremental_field,display_source,has_created_at,has_updated_at,has_deleted_at,nested_objects,arrays,objectid_fields,sensitive_fields,superset_recommended,index_count
+customers,1,1,full_bounded,dimension,P0,dim_customers,True,updatedAt,customerCode,True,True,True,1,1,2,email;phone;address;passwordHash,True,1
+orders,1,1,full_bounded,fact,P0,fact_orders,True,updatedAt,orderNumber,True,True,False,0,1,4,,True,1
+customer_portal_otps,1,1,full_bounded,operational,P4,excl_customer_portal_otps,False,,,False,False,False,0,0,0,otp,False,1

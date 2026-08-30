@@ -1,0 +1,20 @@
+schema_registry_version: 1
+default_timezone: UTC
+overlap_minutes: 5
+max_flatten_depth: 6
+max_array_elements_inspected: 20
+partition:
+  raw_prefix: raw/mongodb
+  curated_prefix: analytics
+  keys: [year, month]
+  avoid: [tenant_id, customer_id, user_id]
+parquet:
+  compression: snappy
+  row_group_mb: 128
+initial_load_batches:
+  - [tenants, branches, users, customers, products, vendors]
+  - [orders, payments, refunds, invoices, subscriptions]
+  - [stock_movements, stock_balances, inventory_items, purchase_orders, purchase_order_items]
+  - [expenses, journal_entries, ledger_transactions, bank_transactions]
+  - [employees, attendance, leave_requests]
+  - [campaigns, customer_loyalty_transactions, sales_leads]

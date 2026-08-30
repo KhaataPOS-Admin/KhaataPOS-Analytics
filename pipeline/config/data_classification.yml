@@ -1,0 +1,53 @@
+never_analytics:
+  exact:
+    - password
+    - passwordHash
+    - hashedPassword
+    - pin
+    - otp
+    - otpHash
+    - otpCode
+    - hashedOtp
+    - secret
+    - clientSecret
+    - twoFactorSecret
+    - twoFactorBackupCodes
+    - apiKey
+    - privateKey
+    - webhookSecret
+    - dedicatedDbUri
+    - encryptionKey
+    - emailVerificationToken
+    - passwordResetToken
+    - refreshToken
+    - refreshTokenHash
+    - accessToken
+  contains:
+    - password
+    - secret
+    - token
+    - otp
+pii_candidates:
+  - email
+  - phone
+  - address
+  - street
+  - pincode
+  - dateOfBirth
+  - ip
+  - lastLoginIp
+  - gstNumber
+  - pan
+  - aadhaar
+  - bankAccount
+  - accountNumber
+  - ifsc
+  - salary
+exclude_collections_default:
+  - customer_portal_otps
+  - directory_customer_otps
+  - sessions
+  - table_sessions
+  - idempotency_records
+  - system.indexes
+  - system.profile

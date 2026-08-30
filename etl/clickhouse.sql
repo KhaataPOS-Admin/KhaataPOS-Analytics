@@ -406,3 +406,14 @@ SELECT
   metadata_modification_time AS last_run_at
 FROM system.tables
 WHERE database = 'khaatapos_data' AND engine LIKE '%MergeTree%';
+
+CREATE OR REPLACE VIEW khaatapos_data.v_curated_catalog AS
+SELECT name AS table_name, engine, total_rows
+FROM system.tables
+WHERE database = 'khaatapos_data'
+  AND (
+    name LIKE 'dim_%'
+    OR name LIKE 'fact_%'
+    OR name LIKE 'v_%'
+  )
+ORDER BY table_name;

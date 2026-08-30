@@ -12,9 +12,15 @@ from sqlalchemy import create_engine, inspect
 
 
 DASH_SLUG = "daily"
-CH_DB_NAME = "ClickHouse khaatapos_data"
-PG_DB_NAME = "PostgreSQL row_data"
-SYS_DB_NAME = "ClickHouse system"
+ANALYTICS_DB_NAME = "KhaataPOS Analytics"
+STALE_DB_NAMES = (
+    "ClickHouse khaatapos_data",
+    "KhaataPOS Warehouse",
+    "ClickHouse system",
+    "PostgreSQL row_data",
+    "postgresql",
+    "clickhousedb",
+)
 VIEWS = (
     "v_daily_kpis",
     "v_open_leads",
@@ -36,7 +42,7 @@ def postgres_uri() -> str:
     return f"postgresql+psycopg2://{user}:{password}@postgres:5432/khaatapos_warehouse"
 
 
-def clickhouse_uri(database: str) -> str:
+def clickhouse_uri(database: str = "khaatapos_data") -> str:
     user = os.environ.get("CLICKHOUSE_USER", "analytics")
     password = quote_plus(os.environ.get("CLICKHOUSE_PASSWORD", ""))
     return f"clickhousedb://{user}:{password}@clickhouse:8123/{database}"
@@ -150,8 +156,6 @@ def build_positions(rows: list[list[tuple[object, int, int]]]) -> str:
 def main() -> None:
     wait_for_clickhouse()
     ch_uri = clickhouse_uri("khaatapos_data")
-    pg_uri = postgres_uri()
-    sys_uri = clickhouse_uri("system")
 
     from superset.app import create_app
 
@@ -178,11 +182,16 @@ def main() -> None:
             db.session.flush()
             return obj
 
-        upsert_db(PG_DB_NAME, pg_uri)
-        upsert_db(SYS_DB_NAME, sys_uri)
-        # keep old name pointing at ClickHouse so previous charts don't die
-        upsert_db("KhaataPOS Warehouse", ch_uri)
-        database = upsert_db(CH_DB_NAME, ch_uri)
+        database = upsert_db(ANALYTICS_DB_NAME, ch_uri)
+
+        for stale_name in STALE_DB_NAMES:
+            stale = db.session.query(Database).filter_by(database_name=stale_name).one_or_none()
+            if stale is None:
+                continue
+            stale.expose_in_sqllab = False
+            stale.allow_run_async = False
+            if stale.database_name != ANALYTICS_DB_NAME:
+                print(f"disabled stale Superset database: {stale_name}")
 
         engine = create_engine(ch_uri)
         inspector = inspect(engine)

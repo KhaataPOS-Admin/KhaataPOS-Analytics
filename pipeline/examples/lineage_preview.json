@@ -1,0 +1,124 @@
+{
+  "edges": [
+    {
+      "from": "customers.address",
+      "to": "dim_customers.address"
+    },
+    {
+      "from": "customers.address.city",
+      "to": "dim_customers.address_city"
+    },
+    {
+      "from": "customers.address.country",
+      "to": "dim_customers.address_country"
+    },
+    {
+      "from": "customers.address.state",
+      "to": "dim_customers.address_state"
+    },
+    {
+      "from": "customers.createdAt",
+      "to": "dim_customers.created_at"
+    },
+    {
+      "from": "customers.customerCode",
+      "to": "dim_customers.customer_display_id"
+    },
+    {
+      "from": "customers._id",
+      "to": "dim_customers.customer_id"
+    },
+    {
+      "from": "customers.deletedAt",
+      "to": "dim_customers.deleted_at"
+    },
+    {
+      "from": "customers.email",
+      "to": "dim_customers.email"
+    },
+    {
+      "from": "customers.name",
+      "to": "dim_customers.name"
+    },
+    {
+      "from": "customers.phone",
+      "to": "dim_customers.phone"
+    },
+    {
+      "from": "customers.status",
+      "to": "dim_customers.status"
+    },
+    {
+      "from": "customers.tags",
+      "to": "dim_customers.tags"
+    },
+    {
+      "from": "customers.tenantId",
+      "to": "dim_customers.tenant_id"
+    },
+    {
+      "from": "customers.totalSpent",
+      "to": "dim_customers.total_spent"
+    },
+    {
+      "from": "customers.updatedAt",
+      "to": "dim_customers.updated_at"
+    },
+    {
+      "from": "orders.createdAt",
+      "to": "fact_orders.created_at"
+    },
+    {
+      "from": "orders.customerId",
+      "to": "fact_orders.customer_id"
+    },
+    {
+      "from": "orders.grandTotal",
+      "to": "fact_orders.grand_total"
+    },
+    {
+      "from": "orders.items",
+      "to": "fact_orders.items"
+    },
+    {
+      "from": "orders.items.[].price",
+      "to": "fact_orders.items_unnamed_price"
+    },
+    {
+      "from": "orders.items.[].productId",
+      "to": "fact_orders.items_unnamed_product_id"
+    },
+    {
+      "from": "orders.items.[].quantity",
+      "to": "fact_orders.items_unnamed_quantity"
+    },
+    {
+      "from": "orders.orderNumber",
+      "to": "fact_orders.order_display_id"
+    },
+    {
+      "from": "orders._id",
+      "to": "fact_orders.order_id"
+    },
+    {
+      "from": "orders.status",
+      "to": "fact_orders.status"
+    },
+    {
+      "from": "orders.subtotal",
+      "to": "fact_orders.subtotal"
+    },
+    {
+      "from": "orders.tenantId",
+      "to": "fact_orders.tenant_id"
+    },
+    {
+      "from": "orders.updatedAt",
+      "to": "fact_orders.updated_at"
+    },
+    {
+      "from": "customer_portal_otps._id",
+      "to": "excl_customer_portal_otps.customer_portal_otp_id"
+    }
+  ]
+}

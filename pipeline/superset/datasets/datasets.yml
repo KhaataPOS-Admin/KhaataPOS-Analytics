@@ -1,0 +1,30 @@
+datasets:
+  - name: sales_orders
+    table: fact_orders
+    description: Completed and in-flight tenant orders
+    time_column: created_at
+    metrics:
+      - name: total_sales
+        expression: SUM(grand_total)
+        confirmed: false
+        note: Confirm grand_total exists after discovery
+      - name: order_count
+        expression: COUNT(DISTINCT order_id)
+        confirmed: true
+  - name: customers
+    table: dim_customers
+    description: Tenant customers
+    time_column: created_at
+    metrics:
+      - name: customer_count
+        expression: COUNT(DISTINCT customer_id)
+        confirmed: true
+  - name: sales_payments
+    table: fact_payments
+    description: Platform and tenant payments
+    time_column: created_at
+    metrics:
+      - name: total_payments
+        expression: SUM(amount)
+        confirmed: false
+        note: Confirm amount after discovery

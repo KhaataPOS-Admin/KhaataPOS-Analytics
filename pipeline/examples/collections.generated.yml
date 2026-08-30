@@ -1,0 +1,21 @@
+collections:
+  customer_portal_otps:
+    enabled: false
+    type: operational
+    primary_key: _id
+    analytics_table: excl_customer_portal_otps
+    priority: P4
+  customers:
+    enabled: true
+    type: dimension
+    incremental_field: updatedAt
+    primary_key: _id
+    analytics_table: dim_customers
+    priority: P0
+  orders:
+    enabled: true
+    type: fact
+    incremental_field: updatedAt
+    primary_key: _id
+    analytics_table: fact_orders
+    priority: P0

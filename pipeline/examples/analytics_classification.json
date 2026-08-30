@@ -1,0 +1,25 @@
+{
+  "collections": [
+    {
+      "source_collection": "customers",
+      "analytics_table": "dim_customers",
+      "classification": "dimension",
+      "priority": "P0",
+      "superset_recommended": true
+    },
+    {
+      "source_collection": "orders",
+      "analytics_table": "fact_orders",
+      "classification": "fact",
+      "priority": "P0",
+      "superset_recommended": true
+    },
+    {
+      "source_collection": "customer_portal_otps",
+      "analytics_table": "excl_customer_portal_otps",
+      "classification": "operational",
+      "priority": "P4",
+      "superset_recommended": false
+    }
+  ]
+}

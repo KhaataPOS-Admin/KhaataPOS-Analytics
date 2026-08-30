@@ -19,7 +19,9 @@ from psycopg2.extras import Json
 from pymongo import MongoClient
 from pymongo.read_preferences import ReadPreference
 
-from clickhouse_wh import ClickHouseWarehouse, ch_dt, flatten_fields, s, u8, ver_of
+from clickhouse_wh import ClickHouseWarehouse, ch_dt, s, u8, ver_of
+from curated import should_sync_collection, skip_collection
+from transform import singularize, to_analytics_row
 
 CART_STATUSES = {"draft", "held"}
 UNPAID_STATUSES = {"unpaid", "partial"}
@@ -177,14 +179,6 @@ def is_secret_key(key: str) -> bool:
     if "otp" in k and "kot" not in k:
         return True
     if "dedicateddb" in k or "encryptionkey" in k:
-        return True
-    return False
-
-
-def skip_collection(name: str) -> bool:
-    if name in SKIP_COLLECTIONS or name.startswith("system."):
-        return True
-    if "_otp" in name and name not in {"kot_tickets"}:
         return True
     return False
 
@@ -1099,38 +1093,65 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
         )
 
 
-def sync_mongo_docs(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
-    names = sorted(name for name in db.list_collection_names() if not skip_collection(name))
-    print(f"row_data + clickhouse collections: {len(names)}")
-    extra = {"branches", "products", "users", "employees", "vendors", "invoices"}
+def sync_typed_extras(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
+    extras = ("branches", "products", "users", "employees", "vendors", "invoices")
+    for name in extras:
+        if name not in db.list_collection_names():
+            continue
+        last = wh.get_watermark(name)
+        query = {**not_deleted(), **watermark_filter(last)}
+        cursor = db[name].find(query).batch_size(500)
+        newest: datetime | None = last
+        count = 0
+        for doc in cursor:
+            extra_typed(ch, name, doc, lookups)
+            count += 1
+            updated = as_dt(doc.get("updatedAt")) or as_dt(doc.get("createdAt"))
+            if updated and (newest is None or updated > newest):
+                newest = updated
+        wh.set_watermark(name, newest, count)
+        wh.commit()
+        print(f"{name}: typed dim/fact upserted {count}")
+
+
+def flat_fields(flat: dict[str, Any], collection: str) -> dict[str, Any]:
+    entity_id = f"{singularize(collection)}_id"
+    skip = {entity_id, "source_mongo_id", "_id", "id"}
+    return {key: value for key, value in flat.items() if key not in skip}
+
+
+def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
+    names = sorted(name for name in db.list_collection_names() if should_sync_collection(name))
+    print(f"flattened clickhouse collections: {len(names)}")
     for name in names:
         last = wh.get_watermark(f"mongo:{name}")
         query = watermark_filter(last)
+        if name != "sales_leads":
+            query = {**not_deleted(), **query}
         cursor = db[name].find(query).batch_size(200)
         pg_rows: list[tuple[Any, ...]] = []
         ch_rows: list[dict[str, Any]] = []
         newest: datetime | None = last
         count = 0
         loaded = datetime.now(timezone.utc)
+        entity_id = f"{singularize(name)}_id"
         for doc in cursor:
-            document_id = oid(doc.get("_id")) or ""
-            payload = bson_to_json(doc, lookups)
-            if not isinstance(payload, dict):
-                payload = {"value": payload}
+            flat = to_analytics_row(doc, collection=name, enable_pii_filter=True)
+            document_id = str(flat.get(entity_id) or oid(doc.get("_id")) or "")
             display = pick_display_id(doc, document_id)
-            payload["display_id"] = display
-            tenant_id = oid(doc.get("tenantId"))
-            tenant_display = lookups.tenant(tenant_id)
+            tenant_id = str(flat.get("tenant_id") or oid(doc.get("tenantId")) or "")
+            tenant_display = lookups.tenant(tenant_id) or ""
+            created = ch_dt(flat.get("created_at")) or as_dt(doc.get("createdAt"))
+            updated = ch_dt(flat.get("updated_at")) or as_dt(doc.get("updatedAt"))
+            payload = flat_fields(flat, name)
             if tenant_display:
-                payload["tenantId_display"] = tenant_display
-            created = as_dt(doc.get("createdAt"))
-            updated = as_dt(doc.get("updatedAt"))
+                payload["tenant_display_id"] = tenant_display
             pg_rows.append(
                 (
                     document_id,
                     display,
-                    tenant_id,
-                    tenant_display,
+                    tenant_id or None,
+                    tenant_display or None,
                     created,
                     updated,
                     Json(payload),
@@ -1146,12 +1167,9 @@ def sync_mongo_docs(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups
                     "updated_at": updated,
                     "loaded_at": loaded,
                     "ver": ver_of(updated, loaded),
-                    "doc": json.dumps(payload, default=str),
-                    "fields": flatten_fields(payload),
+                    "fields": payload,
                 }
             )
-            if name in extra:
-                extra_typed(ch, name, doc, lookups)
             count += 1
             watermarked = updated or created
             if watermarked and (newest is None or watermarked > newest):
@@ -1165,7 +1183,7 @@ def sync_mongo_docs(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups
             ch.insert_collection(name, ch_rows)
         wh.set_watermark(f"mongo:{name}", newest, count)
         wh.commit()
-        print(f"mongo:{name}: upserted {count}")
+        print(f"flat:{name}: upserted {count}")
 
 
 def run_once() -> None:
@@ -1197,7 +1215,8 @@ def run_once() -> None:
         sync_collection(wh, ch, db["customers"], "customers", map_customer(lookups))
         sync_collection(wh, ch, db["orders"], "orders", map_order(lookups))
         sync_collection(wh, ch, db["payments"], "payments", map_payment(lookups))
-        sync_mongo_docs(wh, ch, db, lookups)
+        sync_typed_extras(wh, ch, db, lookups)
+        sync_flat_collections(wh, ch, db, lookups)
         print(f"done in {(datetime.now(timezone.utc) - started).total_seconds():.1f}s")
     finally:
         wh.close()

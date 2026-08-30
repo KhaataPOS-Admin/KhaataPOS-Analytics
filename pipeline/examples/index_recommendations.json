@@ -1,0 +1,20 @@
+[
+  {
+    "collection": "customers",
+    "recommended_index": {
+      "tenantId": 1,
+      "updatedAt": 1
+    },
+    "reason": "Incremental analytics extraction without a matching source index",
+    "action": "Do not create automatically. Review in Atlas before applying."
+  },
+  {
+    "collection": "orders",
+    "recommended_index": {
+      "tenantId": 1,
+      "updatedAt": 1
+    },
+    "reason": "Incremental analytics extraction without a matching source index",
+    "action": "Do not create automatically. Review in Atlas before applying."
+  }
+]

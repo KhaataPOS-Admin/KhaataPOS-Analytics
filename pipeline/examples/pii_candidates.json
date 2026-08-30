@@ -1,0 +1,39 @@
+{
+  "items": [
+    {
+      "collection": "customers",
+      "field": "email",
+      "analytics_name": "email",
+      "sensitivity": "pii_candidate",
+      "action": "mask_or_review"
+    },
+    {
+      "collection": "customers",
+      "field": "phone",
+      "analytics_name": "phone",
+      "sensitivity": "pii_candidate",
+      "action": "mask_or_review"
+    },
+    {
+      "collection": "customers",
+      "field": "address",
+      "analytics_name": "address",
+      "sensitivity": "pii_candidate",
+      "action": "mask_or_review"
+    },
+    {
+      "collection": "customers",
+      "field": "passwordHash",
+      "analytics_name": "password_hash",
+      "sensitivity": "never",
+      "action": "exclude"
+    },
+    {
+      "collection": "customer_portal_otps",
+      "field": "otp",
+      "analytics_name": "otp",
+      "sensitivity": "never",
+      "action": "exclude"
+    }
+  ]
+}
