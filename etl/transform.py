@@ -148,7 +148,7 @@ def resolve_business_display_id(doc: dict[str, Any], entity_id: str, collection:
 
 
 def flatten_path(path: tuple[str, ...]) -> str:
-    return "_".join(to_snake(part) for part in path if part)
+    return "_".join(str(part) for part in path if part)
 
 
 def is_secret_key(key: str) -> bool:
@@ -273,16 +273,12 @@ def _walk(
             )
         return
     name = flatten_path(path) if path else "value"
-    prefix = entity_prefix(collection) if collection else "source"
-    leaf = to_snake(path[-1]) if path else name
-    if path and path[-1] in {"_id", "id"}:
-        out[f"{prefix}_id"] = value
-    elif leaf in {"display_id", "displayid"}:
-        out[f"{prefix}_display_id"] = value
-    elif name == "_id":
-        out[f"{prefix}_id"] = value
+    if path and len(path) == 1 and path[0] in {"displayId"}:
+        out["display_id"] = value
+    elif name == "displayId":
+        out["display_id"] = value
     else:
-        out[to_snake(name) if "." not in name else name] = value
+        out[name] = value
 
 
 def to_analytics_row(
@@ -297,9 +293,11 @@ def to_analytics_row(
     else:
         cleaned = mask_pii(cleaned, enable=env_pii_masked())
     row = flatten_document(cleaned, collection=collection)
-    tenant = doc.get("tenantId") or doc.get("tenant_id")
-    if tenant is not None and "tenant_id" not in row:
-        row["tenant_id"] = str(tenant)
+    mongo_id = doc.get("_id")
+    if mongo_id is not None:
+        row["_id"] = str(mongo_id)
+    if "display_id" not in row:
+        row["display_id"] = resolve_business_display_id(doc, row.get("_id", ""), collection)
     return row
 
 

@@ -21,13 +21,8 @@ from pymongo.read_preferences import ReadPreference
 
 from clickhouse_wh import ClickHouseWarehouse, ch_dt, s, u8, ver_of
 from curated import should_sync_collection, skip_collection
-from transform import (
-    entity_display_column,
-    entity_id_column,
-    resolve_business_display_id,
-    singularize,
-    to_analytics_row,
-)
+from lookups import Lookups, load_lookups
+from transform import resolve_business_display_id, to_analytics_row
 
 CART_STATUSES = {"draft", "held"}
 UNPAID_STATUSES = {"unpaid", "partial"}
@@ -207,38 +202,6 @@ def pick_display_id(doc: dict[str, Any], entity_id: str, collection: str = "") -
     return entity_id[:8] if entity_id else ""
 
 
-class Lookups:
-    def __init__(self) -> None:
-        self.maps: dict[str, dict[str, str]] = {
-            "tenants": {},
-            "customers": {},
-            "orders": {},
-            "invoices": {},
-            "products": {},
-            "branches": {},
-            "users": {},
-            "employees": {},
-            "vendors": {},
-        }
-
-    def tenant(self, tenant_id: str | None) -> str | None:
-        if not tenant_id:
-            return None
-        return self.maps["tenants"].get(tenant_id)
-
-    def get(self, kind: str, document_id: str | None) -> str | None:
-        if not document_id:
-            return None
-        return self.maps.get(kind, {}).get(document_id)
-
-    def resolve_key(self, key: str, value: str) -> str | None:
-        kl = key.lower()
-        for prefix, kind in LOOKUP_PREFIXES:
-            if kl.startswith(prefix):
-                return self.get(kind, value)
-        return None
-
-
 def bson_to_json(value: Any, lookups: Lookups | None = None) -> Any:
     if value is None:
         return None
@@ -325,6 +288,21 @@ class Warehouse:
                         (name,),
                     )
                 print(f"migrated public.mongo_docs → row_data ({len(names)} tables)")
+            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v5",))
+            if not cur.fetchone():
+                cur.execute(
+                    """
+                    DELETE FROM ops.etl_watermarks
+                    WHERE collection_name LIKE 'mongo:%'
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
+                    VALUES ('schema:v5', now(), now(), 0)
+                    """
+                )
+                print("reset mongo:* watermarks for matrix-format resync (schema:v5)")
             cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v4",))
             if not cur.fetchone():
                 cur.execute(
@@ -545,33 +523,6 @@ INVOICE_COLS = [
     "customer_display_id", "invoice_number", "type", "status", "currency", "amount_due",
     "amount_paid", "created_at", "updated_at", "loaded_at", "ver",
 ]
-
-
-def load_lookups(db) -> Lookups:
-    lookups = Lookups()
-    specs = {
-        "tenants": ("slug", "name"),
-        "customers": ("customerCode", "name"),
-        "orders": ("orderNumber",),
-        "invoices": ("invoiceNumber", "number"),
-        "products": ("sku", "name"),
-        "branches": ("code", "name"),
-        "users": ("email", "firstName"),
-        "employees": ("employeeCode", "code", "name"),
-        "vendors": ("code", "name"),
-    }
-    for coll_name, fields in specs.items():
-        if coll_name not in db.list_collection_names():
-            continue
-        projection = {field: 1 for field in fields}
-        for doc in db[coll_name].find({}, projection).batch_size(1000):
-            document_id = str(doc["_id"])
-            lookups.maps[coll_name][document_id] = pick_display_id(doc, document_id, coll_name)
-    print(
-        "lookups · "
-        + " · ".join(f"{name}={len(items)}" for name, items in lookups.maps.items() if items)
-    )
-    return lookups
 
 
 def sync_collection(wh: Warehouse, ch: ClickHouseWarehouse, coll, name: str, mapper) -> None:
@@ -1141,27 +1092,6 @@ def sync_typed_extras(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Looku
         print(f"{name}: typed dim/fact upserted {count}")
 
 
-def flat_fields(flat: dict[str, Any], collection: str) -> dict[str, Any]:
-    id_col = entity_id_column(collection)
-    display_col = entity_display_column(collection)
-    skip = {
-        id_col,
-        display_col,
-        "source_mongo_id",
-        "_id",
-        "id",
-        "display_id",
-        "displayid",
-        "document_id",
-        "doc",
-        "tenant_id",
-        "tenant_display_id",
-        "created_at",
-        "updated_at",
-    }
-    return {key: value for key, value in flat.items() if key not in skip}
-
-
 def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
     names = sorted(name for name in db.list_collection_names() if should_sync_collection(name))
     print(f"flattened clickhouse collections: {len(names)}")
@@ -1176,19 +1106,18 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
         newest: datetime | None = last
         count = 0
         loaded = datetime.now(timezone.utc)
-        id_col = entity_id_column(name)
-        display_col = entity_display_column(name)
         for doc in cursor:
-            flat = to_analytics_row(doc, collection=name, enable_pii_filter=True)
-            entity_id = str(flat.get(id_col) or oid(doc.get("_id")) or "")
-            display = resolve_business_display_id(doc, entity_id, name)
-            tenant_id = str(flat.get("tenant_id") or oid(doc.get("tenantId")) or "")
-            tenant_display = lookups.tenant(tenant_id) or ""
-            created = ch_dt(flat.get("created_at")) or as_dt(doc.get("createdAt"))
-            updated = ch_dt(flat.get("updated_at")) or as_dt(doc.get("updatedAt"))
-            payload = flat_fields(flat, name)
-            if tenant_display:
-                payload["tenant_display_id"] = tenant_display
+            row = to_analytics_row(doc, collection=name, enable_pii_filter=True)
+            row = lookups.enrich_row(row)
+            entity_id = str(row.get("_id") or oid(doc.get("_id")) or "")
+            display = str(row.get("display_id") or resolve_business_display_id(doc, entity_id, name))
+            row["_id"] = entity_id
+            row["display_id"] = display
+            tenant_id = str(row.get("tenantId") or "")
+            tenant_display = str(row.get("tenant_display_id") or lookups.tenant(tenant_id) or "")
+            created = ch_dt(row.get("createdAt")) or as_dt(doc.get("createdAt"))
+            updated = ch_dt(row.get("updatedAt")) or as_dt(doc.get("updatedAt"))
+            pg_payload = {k: v for k, v in row.items() if k not in {"_id", "display_id"}}
             pg_rows.append(
                 (
                     entity_id,
@@ -1197,22 +1126,13 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
                     tenant_display or None,
                     created,
                     updated,
-                    Json(payload),
+                    Json(pg_payload),
                 )
             )
-            ch_rows.append(
-                {
-                    id_col: entity_id,
-                    display_col: display,
-                    "tenant_id": tenant_id,
-                    "tenant_display_id": tenant_display,
-                    "created_at": created,
-                    "updated_at": updated,
-                    "loaded_at": loaded,
-                    "ver": ver_of(updated, loaded),
-                    "fields": payload,
-                }
-            )
+            ch_row = dict(row)
+            ch_row["loaded_at"] = loaded
+            ch_row["ver"] = ver_of(updated or created, loaded)
+            ch_rows.append(ch_row)
             count += 1
             watermarked = updated or created
             if watermarked and (newest is None or watermarked > newest):
@@ -1251,7 +1171,7 @@ def run_once() -> None:
         print(f"Mongo ping ok · db={db_name} · pii={env('PII_MODE', 'full') or 'full'}")
         wh.ensure_schema()
         ch.ensure_schema()
-        lookups = load_lookups(db)
+        lookups = load_lookups(db, skip=skip_collection)
         sync_collection(wh, ch, db["tenants"], "tenants", map_tenant(lookups))
         sync_collection(wh, ch, db["sales_leads"], "sales_leads", map_lead(lookups))
         sync_collection(wh, ch, db["subscriptions"], "subscriptions", map_subscription(lookups))

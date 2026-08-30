@@ -1,4 +1,4 @@
-"""ClickHouse warehouse: typed facts + flattened collection tables (no raw doc blob)."""
+"""ClickHouse flat collection tables — matrix format (_id, display_id, camelCase fields)."""
 
 from __future__ import annotations
 
@@ -11,18 +11,11 @@ from typing import Any
 
 import clickhouse_connect
 
-from transform import entity_display_column, entity_id_column
+from transform import resolve_business_display_id
 
-SAFE = re.compile(r"^[a-z][a-z0-9_]{0,50}$")
+SAFE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 
-BASE_IDENTITY = {
-    "tenant_id",
-    "tenant_display_id",
-    "created_at",
-    "updated_at",
-    "loaded_at",
-    "ver",
-}
+SYSTEM_COLS = {"loaded_at", "ver"}
 
 
 def s(value: Any) -> str:
@@ -140,28 +133,22 @@ class ClickHouseWarehouse:
     def ensure_collection_table(self, name: str) -> None:
         if not SAFE.match(name):
             return
-        id_col = entity_id_column(name)
-        display_col = entity_display_column(name)
         self.client.command(
             f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{name}
             (
-              {id_col} String,
-              {display_col} String,
-              tenant_id String,
-              tenant_display_id String,
-              created_at Nullable(DateTime64(3, 'UTC')),
-              updated_at Nullable(DateTime64(3, 'UTC')),
+              _id String,
+              display_id String,
               loaded_at DateTime64(3, 'UTC'),
               ver UInt64
             )
             ENGINE = ReplacingMergeTree(ver)
-            ORDER BY {id_col}
+            ORDER BY _id
             """
         )
-        self._migrate_collection_table(name, id_col, display_col)
+        self._migrate_collection_table(name)
 
-    def _migrate_collection_table(self, name: str, id_col: str, display_col: str) -> None:
+    def _migrate_collection_table(self, name: str) -> None:
         try:
             rows = self.client.query(f"DESCRIBE TABLE {self.database}.{name}").result_rows
         except Exception:
@@ -169,69 +156,65 @@ class ClickHouseWarehouse:
         col_names = {str(row[0]) for row in rows}
         if "doc" in col_names:
             self.client.command(f"ALTER TABLE {self.database}.{name} DROP COLUMN IF EXISTS doc")
-            print(f"migrated {name}: dropped doc column")
-        if "document_id" in col_names and id_col not in col_names:
-            self.client.command(
-                f"ALTER TABLE {self.database}.{name} RENAME COLUMN document_id TO {id_col}"
-            )
-            print(f"migrated {name}: document_id → {id_col}")
-        if "display_id" in col_names and display_col not in col_names:
-            self.client.command(
-                f"ALTER TABLE {self.database}.{name} RENAME COLUMN display_id TO {display_col}"
-            )
-            print(f"migrated {name}: display_id → {display_col}")
-
-    def _identity_cols(self, name: str) -> set[str]:
-        return BASE_IDENTITY | {entity_id_column(name), entity_display_column(name)}
-
-    def _ensure_column(self, table: str, column: str, ch_type: str, *, collection: str) -> None:
-        identity = self._identity_cols(collection)
-        if column in identity or not re.match(r"^[a-z][a-z0-9_]*$", column):
-            return
-        self.client.command(
-            f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
+            print(f"migrated {name}: dropped doc")
+        renames = (
+            ("document_id", "_id"),
+            ("account_category_id", "_id"),
+            ("account_group_id", "_id"),
         )
+        for old, new in renames:
+            if old in col_names and new not in col_names:
+                self.client.command(f"ALTER TABLE {self.database}.{name} RENAME COLUMN {old} TO {new}")
+                print(f"migrated {name}: {old} → {new}")
+                col_names.discard(old)
+                col_names.add(new)
+        if "display_id" not in col_names:
+            for col in list(col_names):
+                if col.endswith("_display_id") and col.count("_") >= 2:
+                    self.client.command(
+                        f"ALTER TABLE {self.database}.{name} RENAME COLUMN {col} TO display_id"
+                    )
+                    print(f"migrated {name}: {col} → display_id")
+                    break
 
     def insert_typed(self, table: str, column_names: list[str], rows: list[list[Any]]) -> None:
         if not rows:
             return
         self.client.insert(table, rows, column_names=column_names, database=self.database)
 
+    def _ensure_column(self, table: str, column: str, ch_type: str) -> None:
+        if column in SYSTEM_COLS or not SAFE.match(column):
+            return
+        self.client.command(
+            f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
+        )
+
     def insert_collection(self, name: str, rows: list[dict[str, Any]]) -> None:
         if not rows or not SAFE.match(name):
             return
-        id_col = entity_id_column(name)
-        display_col = entity_display_column(name)
         self.ensure_collection_table(name)
         extra_cols: dict[str, str] = {}
         prepared: list[dict[str, Any]] = []
-        identity = self._identity_cols(name)
         for row in rows:
-            out = {
-                id_col: s(row.get(id_col)),
-                display_col: s(row.get(display_col)),
-                "tenant_id": s(row.get("tenant_id")),
-                "tenant_display_id": s(row.get("tenant_display_id")),
-                "created_at": ch_dt(row.get("created_at")),
-                "updated_at": ch_dt(row.get("updated_at")),
+            out: dict[str, Any] = {
+                "_id": s(row.get("_id")),
+                "display_id": s(row.get("display_id")),
                 "loaded_at": ch_dt(row.get("loaded_at")) or datetime.now(timezone.utc),
                 "ver": int(row.get("ver") or 0),
             }
-            payload = row.get("fields") or {}
-            if isinstance(payload, dict):
-                for key, value in payload.items():
-                    col = str(key)
-                    if col in identity or col in {"doc", "document_id", "display_id"}:
-                        continue
-                    if not re.match(r"^[a-z][a-z0-9_]*$", col):
-                        continue
-                    ch_type = infer_ch_type(value)
-                    extra_cols.setdefault(col, ch_type)
-                    out[col] = coerce_value(value, ch_type)
+            for key, value in row.items():
+                if key in {"fields", "_id", "display_id", "loaded_at", "ver", "doc"}:
+                    continue
+                col = str(key)
+                if not SAFE.match(col):
+                    continue
+                ch_type = infer_ch_type(value)
+                extra_cols.setdefault(col, ch_type)
+                out[col] = coerce_value(value, ch_type)
             prepared.append(out)
 
         for col, ch_type in extra_cols.items():
-            self._ensure_column(name, col, ch_type, collection=name)
+            self._ensure_column(name, col, ch_type)
 
         columns = list(prepared[0].keys())
         for row in prepared[1:]:
@@ -242,7 +225,7 @@ class ClickHouseWarehouse:
                     columns.append(col)
                     ch_type = extra_cols.get(col, "Nullable(String)")
                     extra_cols.setdefault(col, ch_type)
-                    self._ensure_column(name, col, ch_type, collection=name)
+                    self._ensure_column(name, col, ch_type)
                     for prev in prepared:
                         prev.setdefault(col, None)
 

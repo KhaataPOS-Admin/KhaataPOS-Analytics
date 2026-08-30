@@ -47,8 +47,4 @@ def skip_collection(name: str) -> bool:
 
 
 def should_sync_collection(name: str) -> bool:
-    if skip_collection(name):
-        return False
-    if name in TYPED_SYNC_COLLECTIONS:
-        return False
-    return True
+    return not skip_collection(name)
