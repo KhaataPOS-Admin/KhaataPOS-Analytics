@@ -21,7 +21,13 @@ from pymongo.read_preferences import ReadPreference
 
 from clickhouse_wh import ClickHouseWarehouse, ch_dt, s, u8, ver_of
 from curated import should_sync_collection, skip_collection
-from transform import singularize, to_analytics_row
+from transform import (
+    entity_display_column,
+    entity_id_column,
+    resolve_business_display_id,
+    singularize,
+    to_analytics_row,
+)
 
 CART_STATUSES = {"draft", "held"}
 UNPAID_STATUSES = {"unpaid", "partial"}
@@ -183,7 +189,13 @@ def is_secret_key(key: str) -> bool:
     return False
 
 
-def pick_display_id(doc: dict[str, Any], document_id: str) -> str:
+def pick_display_id(doc: dict[str, Any], entity_id: str, collection: str = "") -> str:
+    if collection:
+        return resolve_business_display_id(doc, entity_id, collection)
+    for key in ("display_id", "displayId"):
+        value = doc.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
     for key in DISPLAY_FIELDS:
         value = doc.get(key)
         if value is not None and str(value).strip():
@@ -192,7 +204,7 @@ def pick_display_id(doc: dict[str, Any], document_id: str) -> str:
     last = text(doc.get("lastName"))
     if first:
         return f"{first} {last or ''}".strip()
-    return document_id[:8] if document_id else ""
+    return entity_id[:8] if entity_id else ""
 
 
 class Lookups:
@@ -313,6 +325,21 @@ class Warehouse:
                         (name,),
                     )
                 print(f"migrated public.mongo_docs → row_data ({len(names)} tables)")
+            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v4",))
+            if not cur.fetchone():
+                cur.execute(
+                    """
+                    DELETE FROM ops.etl_watermarks
+                    WHERE collection_name LIKE 'mongo:%'
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
+                    VALUES ('schema:v4', now(), now(), 0)
+                    """
+                )
+                print("reset mongo:* watermarks for flattened column resync (schema:v4)")
             cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v3",))
             if not cur.fetchone():
                 cur.execute(
@@ -539,7 +566,7 @@ def load_lookups(db) -> Lookups:
         projection = {field: 1 for field in fields}
         for doc in db[coll_name].find({}, projection).batch_size(1000):
             document_id = str(doc["_id"])
-            lookups.maps[coll_name][document_id] = pick_display_id(doc, document_id)
+            lookups.maps[coll_name][document_id] = pick_display_id(doc, document_id, coll_name)
     print(
         "lookups · "
         + " · ".join(f"{name}={len(items)}" for name, items in lookups.maps.items() if items)
@@ -1115,8 +1142,23 @@ def sync_typed_extras(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Looku
 
 
 def flat_fields(flat: dict[str, Any], collection: str) -> dict[str, Any]:
-    entity_id = f"{singularize(collection)}_id"
-    skip = {entity_id, "source_mongo_id", "_id", "id"}
+    id_col = entity_id_column(collection)
+    display_col = entity_display_column(collection)
+    skip = {
+        id_col,
+        display_col,
+        "source_mongo_id",
+        "_id",
+        "id",
+        "display_id",
+        "displayid",
+        "document_id",
+        "doc",
+        "tenant_id",
+        "tenant_display_id",
+        "created_at",
+        "updated_at",
+    }
     return {key: value for key, value in flat.items() if key not in skip}
 
 
@@ -1134,11 +1176,12 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
         newest: datetime | None = last
         count = 0
         loaded = datetime.now(timezone.utc)
-        entity_id = f"{singularize(name)}_id"
+        id_col = entity_id_column(name)
+        display_col = entity_display_column(name)
         for doc in cursor:
             flat = to_analytics_row(doc, collection=name, enable_pii_filter=True)
-            document_id = str(flat.get(entity_id) or oid(doc.get("_id")) or "")
-            display = pick_display_id(doc, document_id)
+            entity_id = str(flat.get(id_col) or oid(doc.get("_id")) or "")
+            display = resolve_business_display_id(doc, entity_id, name)
             tenant_id = str(flat.get("tenant_id") or oid(doc.get("tenantId")) or "")
             tenant_display = lookups.tenant(tenant_id) or ""
             created = ch_dt(flat.get("created_at")) or as_dt(doc.get("createdAt"))
@@ -1148,7 +1191,7 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
                 payload["tenant_display_id"] = tenant_display
             pg_rows.append(
                 (
-                    document_id,
+                    entity_id,
                     display,
                     tenant_id or None,
                     tenant_display or None,
@@ -1159,8 +1202,8 @@ def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: L
             )
             ch_rows.append(
                 {
-                    "document_id": document_id,
-                    "display_id": display,
+                    id_col: entity_id,
+                    display_col: display,
                     "tenant_id": tenant_id,
                     "tenant_display_id": tenant_display,
                     "created_at": created,
