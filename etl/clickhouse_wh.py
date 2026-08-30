@@ -17,6 +17,21 @@ SAFE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 
 SYSTEM_COLS = {"loaded_at", "ver"}
 
+# Old ETL schemas we must not keep (fixed snake_case + doc blob).
+LEGACY_FLAT_MARKERS = frozenset({"doc", "document_id"})
+
+
+def is_legacy_flat_table(col_names: set[str]) -> bool:
+    if col_names & LEGACY_FLAT_MARKERS:
+        return True
+    if "document_id" in col_names and "_id" not in col_names:
+        return True
+    if "tenant_id" in col_names and "tenantId" not in col_names:
+        return True
+    if "created_at" in col_names and "createdAt" not in col_names:
+        return True
+    return False
+
 
 def s(value: Any) -> str:
     if value is None:
@@ -133,6 +148,14 @@ class ClickHouseWarehouse:
     def ensure_collection_table(self, name: str) -> None:
         if not SAFE.match(name):
             return
+        try:
+            rows = self.client.query(f"DESCRIBE TABLE {self.database}.{name}").result_rows
+            col_names = {str(row[0]) for row in rows}
+            if is_legacy_flat_table(col_names):
+                self.client.command(f"DROP TABLE IF EXISTS {self.database}.{name}")
+                print(f"rebuilt {name}: dropped legacy schema (doc/document_id/snake_case)")
+        except Exception:
+            pass
         self.client.command(
             f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{name}
@@ -146,36 +169,11 @@ class ClickHouseWarehouse:
             ORDER BY _id
             """
         )
-        self._migrate_collection_table(name)
 
-    def _migrate_collection_table(self, name: str) -> None:
-        try:
-            rows = self.client.query(f"DESCRIBE TABLE {self.database}.{name}").result_rows
-        except Exception:
-            return
-        col_names = {str(row[0]) for row in rows}
-        if "doc" in col_names:
-            self.client.command(f"ALTER TABLE {self.database}.{name} DROP COLUMN IF EXISTS doc")
-            print(f"migrated {name}: dropped doc")
-        renames = (
-            ("document_id", "_id"),
-            ("account_category_id", "_id"),
-            ("account_group_id", "_id"),
-        )
-        for old, new in renames:
-            if old in col_names and new not in col_names:
-                self.client.command(f"ALTER TABLE {self.database}.{name} RENAME COLUMN {old} TO {new}")
-                print(f"migrated {name}: {old} → {new}")
-                col_names.discard(old)
-                col_names.add(new)
-        if "display_id" not in col_names:
-            for col in list(col_names):
-                if col.endswith("_display_id") and col.count("_") >= 2:
-                    self.client.command(
-                        f"ALTER TABLE {self.database}.{name} RENAME COLUMN {col} TO display_id"
-                    )
-                    print(f"migrated {name}: {col} → display_id")
-                    break
+    def prepare_flat_collections(self, names: list[str]) -> None:
+        for name in names:
+            self.ensure_collection_table(name)
+        print(f"prepared {len(names)} flat clickhouse tables")
 
     def insert_typed(self, table: str, column_names: list[str], rows: list[list[Any]]) -> None:
         if not rows:

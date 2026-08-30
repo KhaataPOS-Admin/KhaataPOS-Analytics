@@ -288,6 +288,21 @@ class Warehouse:
                         (name,),
                     )
                 print(f"migrated public.mongo_docs → row_data ({len(names)} tables)")
+            cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v6",))
+            if not cur.fetchone():
+                cur.execute(
+                    """
+                    DELETE FROM ops.etl_watermarks
+                    WHERE collection_name LIKE 'mongo:%'
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO ops.etl_watermarks (collection_name, last_updated_at, last_run_at, rows_upserted)
+                    VALUES ('schema:v6', now(), now(), 0)
+                    """
+                )
+                print("reset mongo:* watermarks — legacy flat tables will rebuild (schema:v6)")
             cur.execute("SELECT 1 FROM ops.etl_watermarks WHERE collection_name = %s", ("schema:v5",))
             if not cur.fetchone():
                 cur.execute(
@@ -1095,6 +1110,7 @@ def sync_typed_extras(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Looku
 def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
     names = sorted(name for name in db.list_collection_names() if should_sync_collection(name))
     print(f"flattened clickhouse collections: {len(names)}")
+    ch.prepare_flat_collections(names)
     for name in names:
         last = wh.get_watermark(f"mongo:{name}")
         query = watermark_filter(last)
