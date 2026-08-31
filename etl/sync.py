@@ -63,6 +63,7 @@ SECRET_EXACT = {
 }
 
 DISPLAY_FIELDS = (
+    "displayId",
     "orderNumber",
     "invoiceNumber",
     "customerCode",
@@ -643,6 +644,7 @@ def map_tenant(lookups: Lookups):
         addr = doc.get("address") if isinstance(doc.get("address"), dict) else {}
         tenant_id = oid(doc.get("_id")) or ""
         slug = text(doc.get("slug"))
+        display = pick_display_id(doc, tenant_id, "tenants")
         email = text(doc.get("email"))
         phone = text(doc.get("phone"))
         if not pii_full():
@@ -650,7 +652,7 @@ def map_tenant(lookups: Lookups):
             phone = mask_phone(phone)
         return (
             tenant_id,
-            slug or tenant_id[:8],
+            display,
             slug,
             doc.get("name"),
             doc.get("businessType"),
@@ -676,11 +678,12 @@ def map_customer(lookups: Lookups):
         customer_id = oid(doc.get("_id")) or ""
         tenant_id = oid(doc.get("tenantId"))
         code = text(doc.get("customerCode"))
+        display = pick_display_id(doc, customer_id, "customers")
         email = text(doc.get("email"))
         phone = text(doc.get("phone"))
         return (
             customer_id,
-            code or customer_id[:8],
+            display,
             tenant_id,
             lookups.tenant(tenant_id),
             code,
@@ -713,9 +716,10 @@ def map_lead(_lookups: Lookups):
         message = text(doc.get("message"))
         last_step = doc.get("lastStep")
         converted = bool(doc.get("convertedAt"))
+        display = pick_display_id(doc, lead_id, "sales_leads")
         return (
             lead_id,
-            email or text(doc.get("name")) or lead_id[:8],
+            display,
             doc.get("name"),
             email if pii_full() else email_domain(email),
             email_domain(email),
@@ -743,8 +747,7 @@ def map_subscription(lookups: Lookups):
         sub_id = oid(doc.get("_id")) or ""
         tenant_id = oid(doc.get("tenantId"))
         tenant_display = lookups.tenant(tenant_id)
-        plan = text(doc.get("planSlug")) or text(doc.get("planName"))
-        display = " · ".join(part for part in (tenant_display, plan) if part) or sub_id[:8]
+        display = pick_display_id(doc, sub_id, "subscriptions")
         return (
             sub_id,
             display,
@@ -776,6 +779,7 @@ def map_order(lookups: Lookups):
         tenant_display = lookups.tenant(tenant_id)
         customer_id = oid(doc.get("customerId"))
         order_number = text(doc.get("orderNumber"))
+        order_display = pick_display_id(doc, order_id, "orders")
         created = as_dt(doc.get("createdAt"))
         lines: list[tuple[Any, ...]] = []
         for i, item in enumerate(items, start=1):
@@ -788,7 +792,7 @@ def map_order(lookups: Lookups):
                 (
                     order_id,
                     i,
-                    f"{order_number or order_id[:8]}-{i}",
+                    f"{order_display}-{i}",
                     tenant_id,
                     tenant_display,
                     product_id,
@@ -802,7 +806,7 @@ def map_order(lookups: Lookups):
             )
         row = (
             order_id,
-            order_number or order_id[:8],
+            order_display,
             tenant_id,
             tenant_display,
             oid(doc.get("branchId")),
@@ -834,11 +838,7 @@ def map_payment(lookups: Lookups):
         payment_id = oid(doc.get("_id")) or ""
         tenant_id = oid(doc.get("tenantId"))
         order_id = oid(doc.get("orderId"))
-        display = (
-            text(doc.get("providerTransactionId"))
-            or text(doc.get("method"))
-            or payment_id[:8]
-        )
+        display = pick_display_id(doc, payment_id, "payments")
         return (
             payment_id,
             display,
@@ -868,6 +868,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
     if name == "branches":
         addr = doc.get("address") if isinstance(doc.get("address"), dict) else {}
         code = text(doc.get("code"))
+        display = pick_display_id(doc, document_id, "branches")
         ch.insert_typed(
             "dim_branch",
             BRANCH_COLS,
@@ -875,7 +876,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        code or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(code),
@@ -896,6 +897,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
     elif name == "products":
         price = doc.get("price") if isinstance(doc.get("price"), dict) else {}
         sku = text(doc.get("sku"))
+        display = pick_display_id(doc, document_id, "products")
         ch.insert_typed(
             "dim_product",
             PRODUCT_COLS,
@@ -903,7 +905,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        sku or text(doc.get("name")) or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(sku),
@@ -923,6 +925,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
         )
     elif name == "users":
         email = text(doc.get("email"))
+        display = pick_display_id(doc, document_id, "users")
         ch.insert_typed(
             "dim_user",
             USER_COLS,
@@ -930,7 +933,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        email or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(email),
@@ -949,6 +952,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
     elif name == "employees":
         contact = doc.get("contact") if isinstance(doc.get("contact"), dict) else {}
         code = text(doc.get("employeeCode"))
+        display = pick_display_id(doc, document_id, "employees")
         ch.insert_typed(
             "dim_employee",
             EMPLOYEE_COLS,
@@ -956,7 +960,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        code or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(code),
@@ -973,6 +977,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
             ],
         )
     elif name == "vendors":
+        display = pick_display_id(doc, document_id, "vendors")
         ch.insert_typed(
             "dim_vendor",
             VENDOR_COLS,
@@ -980,7 +985,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        text(doc.get("name")) or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(doc.get("name")),
@@ -997,6 +1002,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
         )
     elif name == "invoices":
         number = text(doc.get("invoiceNumber"))
+        display = pick_display_id(doc, document_id, "invoices")
         customer_id = oid(doc.get("customerId"))
         ch.insert_typed(
             "fact_invoices",
@@ -1005,7 +1011,7 @@ def extra_typed(ch: ClickHouseWarehouse, name: str, doc: dict[str, Any], lookups
                 stamp_row(
                     [
                         document_id,
-                        number or document_id[:8],
+                        display,
                         nstr(tenant_id),
                         nstr(tenant_display),
                         nstr(oid(doc.get("orderId"))),

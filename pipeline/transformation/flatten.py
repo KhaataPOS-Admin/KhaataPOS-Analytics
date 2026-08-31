@@ -43,7 +43,11 @@ def _walk(
             out[name] = [str(item) if item is not None else None for item in value]
         return
     name = flatten_path(path) if path else "value"
-    if path and path[-1] in {"_id", "id"}:
+    if path and len(path) == 1 and path[0] in {"displayId"}:
+        out["display_id"] = value
+    elif name == "displayId" or name == "display_id":
+        out["display_id"] = value
+    elif path and path[-1] in {"_id", "id"}:
         out["source_mongo_id"] = value
         out[f"{singularize(collection) if collection else 'source'}_id"] = value
     elif name == "_id":
