@@ -64,20 +64,24 @@ def ch_dt(value: Any) -> datetime | None:
 
 
 def infer_ch_type(value: Any) -> str:
-    if isinstance(value, bool):
-        return "Nullable(UInt8)"
-    if isinstance(value, datetime):
-        return "Nullable(DateTime64(3, 'UTC'))"
-    if isinstance(value, int) and not isinstance(value, bool):
-        return "Nullable(Int64)"
-    if isinstance(value, float):
-        return "Nullable(Float64)"
+    """All dynamic Mongo fields land as Nullable(String) — avoids int/float drift."""
     return "Nullable(String)"
 
 
 def coerce_value(value: Any, ch_type: str) -> Any:
     if value is None:
         return None
+    if ch_type == "Nullable(String)" or "String" in ch_type:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, datetime):
+            dt = ch_dt(value)
+            return dt.isoformat() if dt else None
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, default=str)
+        return str(value)
     if "DateTime" in ch_type:
         return ch_dt(value)
     if ch_type == "Nullable(UInt8)":
@@ -195,11 +199,22 @@ class ClickHouseWarehouse:
         print(f"prepared {len(names)} flat tables · rebuilt={rebuilt}")
 
     def _ensure_column(self, table: str, column: str, ch_type: str) -> None:
-        if column in SYSTEM_COLS or not SAFE.match(column):
+        if column in SYSTEM_COLS or column in {"_id", "display_id"} or not SAFE.match(column):
             return
-        self.client.command(
-            f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
-        )
+        ch_type = "Nullable(String)"
+        try:
+            rows = self.client.query(f"DESCRIBE TABLE {self.database}.{table}").result_rows
+            existing = {str(r[0]): str(r[1]) for r in rows}
+        except Exception:
+            existing = {}
+        if column not in existing:
+            self.client.command(
+                f"ALTER TABLE {self.database}.{table} ADD COLUMN IF NOT EXISTS {column} {ch_type}"
+            )
+        elif "String" not in existing[column]:
+            self.client.command(
+                f"ALTER TABLE {self.database}.{table} MODIFY COLUMN {column} {ch_type}"
+            )
 
     def insert_typed(self, table: str, column_names: list[str], rows: list[list[Any]]) -> None:
         if rows:
@@ -224,13 +239,13 @@ class ClickHouseWarehouse:
                 col = str(key)
                 if not SAFE.match(col):
                     continue
-                ch_type = infer_ch_type(value)
+                ch_type = "Nullable(String)"
                 extra_cols.setdefault(col, ch_type)
                 out[col] = coerce_value(value, ch_type)
             prepared.append(out)
 
-        for col, ch_type in extra_cols.items():
-            self._ensure_column(name, col, ch_type)
+        for col in extra_cols:
+            self._ensure_column(name, col, "Nullable(String)")
 
         columns = list(prepared[0].keys())
         for row in prepared[1:]:
@@ -239,14 +254,19 @@ class ClickHouseWarehouse:
             for col in row:
                 if col not in columns:
                     columns.append(col)
-                    ch_type = extra_cols.get(col, "Nullable(String)")
-                    extra_cols.setdefault(col, ch_type)
-                    self._ensure_column(name, col, ch_type)
+                    extra_cols.setdefault(col, "Nullable(String)")
+                    self._ensure_column(name, col, "Nullable(String)")
                     for prev in prepared:
                         prev.setdefault(col, None)
 
         values = [[row.get(col) for col in columns] for row in prepared]
-        self.client.insert(name, values, column_names=columns, database=self.database)
+        try:
+            self.client.insert(name, values, column_names=columns, database=self.database)
+        except Exception as exc:
+            print(f"insert retry {name} after type fix: {exc}")
+            for col in extra_cols:
+                self._ensure_column(name, col, "Nullable(String)")
+            self.client.insert(name, values, column_names=columns, database=self.database)
 
     def close(self) -> None:
         self.client.close()

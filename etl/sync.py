@@ -1053,62 +1053,75 @@ def sync_typed_extras(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Looku
         print(f"{name}: typed dim/fact upserted {count}")
 
 
+def flush_ch_rows(ch: ClickHouseWarehouse, name: str, ch_rows: list[dict[str, Any]]) -> None:
+    if not ch_rows:
+        return
+    try:
+        ch.insert_collection(name, ch_rows)
+    except Exception as exc:
+        print(f"flat:{name}: clickhouse insert warn: {exc}")
+
+
 def sync_flat_collections(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
     names = sorted(name for name in db.list_collection_names() if should_sync_collection(name))
     print(f"flattened clickhouse collections: {len(names)}")
     ch.prepare_flat_collections(names)
     for name in names:
-        last = wh.get_watermark(f"mongo:{name}")
-        query = watermark_filter(last)
-        if name != "sales_leads":
-            query = {**not_deleted(), **query}
-        cursor = db[name].find(query).batch_size(200)
-        pg_rows: list[tuple[Any, ...]] = []
-        ch_rows: list[dict[str, Any]] = []
-        newest: datetime | None = last
-        count = 0
-        loaded = datetime.now(timezone.utc)
-        for doc in cursor:
-            row = to_analytics_row(doc, collection=name, enable_pii_filter=True)
-            row = lookups.enrich_row(row)
-            entity_id = str(row.get("_id") or oid(doc.get("_id")) or "")
-            display = str(row.get("display_id") or resolve_business_display_id(doc, entity_id, name))
-            row["_id"] = entity_id
-            row["display_id"] = display
-            tenant_id = str(row.get("tenantId") or "")
-            tenant_display = str(row.get("tenant_display_id") or lookups.tenant(tenant_id) or "")
-            created = ch_dt(row.get("createdAt")) or as_dt(doc.get("createdAt"))
-            updated = ch_dt(row.get("updatedAt")) or as_dt(doc.get("updatedAt"))
-            pg_payload = {k: v for k, v in row.items() if k not in {"_id", "display_id"}}
-            pg_rows.append(
-                (
-                    entity_id,
-                    display,
-                    tenant_id or None,
-                    tenant_display or None,
-                    created,
-                    updated,
-                    Json(pg_payload),
+        try:
+            last = wh.get_watermark(f"mongo:{name}")
+            query = watermark_filter(last)
+            if name != "sales_leads":
+                query = {**not_deleted(), **query}
+            cursor = db[name].find(query).batch_size(200)
+            pg_rows: list[tuple[Any, ...]] = []
+            ch_rows: list[dict[str, Any]] = []
+            newest: datetime | None = last
+            count = 0
+            loaded = datetime.now(timezone.utc)
+            for doc in cursor:
+                row = to_analytics_row(doc, collection=name, enable_pii_filter=True)
+                row = lookups.enrich_row(row)
+                entity_id = str(row.get("_id") or oid(doc.get("_id")) or "")
+                display = str(row.get("display_id") or resolve_business_display_id(doc, entity_id, name))
+                row["_id"] = entity_id
+                row["display_id"] = display
+                tenant_id = str(row.get("tenantId") or "")
+                tenant_display = str(row.get("tenant_display_id") or lookups.tenant(tenant_id) or "")
+                created = ch_dt(row.get("createdAt")) or as_dt(doc.get("createdAt"))
+                updated = ch_dt(row.get("updatedAt")) or as_dt(doc.get("updatedAt"))
+                pg_payload = {k: v for k, v in row.items() if k not in {"_id", "display_id"}}
+                pg_rows.append(
+                    (
+                        entity_id,
+                        display,
+                        tenant_id or None,
+                        tenant_display or None,
+                        created,
+                        updated,
+                        Json(pg_payload),
+                    )
                 )
-            )
-            ch_row = dict(row)
-            ch_row["loaded_at"] = loaded
-            ch_row["ver"] = ver_of(updated or created, loaded)
-            ch_rows.append(ch_row)
-            count += 1
-            watermarked = updated or created
-            if watermarked and (newest is None or watermarked > newest):
-                newest = watermarked
-            if len(pg_rows) >= 200:
+                ch_row = dict(row)
+                ch_row["loaded_at"] = loaded
+                ch_row["ver"] = ver_of(updated or created, loaded)
+                ch_rows.append(ch_row)
+                count += 1
+                watermarked = updated or created
+                if watermarked and (newest is None or watermarked > newest):
+                    newest = watermarked
+                if len(pg_rows) >= 200:
+                    wh.upsert_row_docs(name, pg_rows)
+                    flush_ch_rows(ch, name, ch_rows)
+                    pg_rows, ch_rows = [], []
+            if pg_rows:
                 wh.upsert_row_docs(name, pg_rows)
-                ch.insert_collection(name, ch_rows)
-                pg_rows, ch_rows = [], []
-        if pg_rows:
-            wh.upsert_row_docs(name, pg_rows)
-            ch.insert_collection(name, ch_rows)
-        wh.set_watermark(f"mongo:{name}", newest, count)
-        wh.commit()
-        print(f"flat:{name}: upserted {count}")
+                flush_ch_rows(ch, name, ch_rows)
+            wh.set_watermark(f"mongo:{name}", newest, count)
+            wh.commit()
+            print(f"flat:{name}: upserted {count}")
+        except Exception as exc:
+            print(f"flat:{name}: skipped due to error: {exc}")
+            wh.commit()
 
 
 def run_typed_sync(wh: Warehouse, ch: ClickHouseWarehouse, db, lookups: Lookups) -> None:
